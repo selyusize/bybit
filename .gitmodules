@@ -1,0 +1,3 @@
+[submodule "stopper"]
+	path = stopper
+	url = https://github.com/selyusize/bybit-stopper.git
