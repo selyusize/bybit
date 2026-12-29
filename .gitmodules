@@ -1,3 +1,6 @@
 [submodule "stopper"]
 	path = stopper
 	url = https://github.com/selyusize/bybit-stopper.git
+[submodule "infra/bybit-sdk"]
+	path = infra/bybit-sdk
+	url = https://github.com/bybit-exchange/bybit-rust-api.git
