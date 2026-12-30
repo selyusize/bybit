@@ -1,0 +1,64 @@
+[project]
+services = ["hunters/*", "stopper"]
+shared = "shared"
+
+[rules]
+require_dockerfile = true
+require_handler = true
+require_fetcher = true
+forbid_unwrap = true
+forbid_expect = true
+forbid_panic = true
+money_fields = ["price", "qty", "quantity", "volume", "amount", "fee", "balance", "notional", "pnl"]
+# Только инфраструктурные адаптеры работают с этими пакетами.
+infrastructure_only = ["bybit_api", "sqlx", "diesel", "sea_orm", "tokio_postgres", "redis", "rdkafka", "async_nats", "reqwest", "tokio_tungstenite"]
+
+# Для связей внутри слоя действуют дополнительные правила ARCH013. Имена внешних крейтов пишем как в Rust.
+[layers.entity]
+allow = ["error"]
+deny_external = ["axum", "hyper", "tower", "tokio"]
+
+[layers.service]
+allow = ["entity", "error"]
+deny_external = ["axum", "hyper", "tower", "tokio"]
+
+[layers.error]
+allow = []
+deny_external = ["axum", "hyper", "tower"]
+
+[layers.port]
+allow = ["entity", "error"]
+deny_external = ["axum", "hyper", "tower"]
+
+[layers.command]
+allow = ["entity", "service", "port", "error"]
+deny_external = ["axum", "hyper", "tower"]
+
+[layers.query]
+allow = ["entity", "port", "error"]
+deny_external = ["axum", "hyper", "tower"]
+
+[layers.aggregate]
+allow = ["query", "error"]
+deny_external = ["axum", "hyper", "tower"]
+
+[layers.http]
+allow = ["command", "query", "aggregate", "error"]
+
+[layers.cli]
+allow = ["command", "query", "aggregate", "error"]
+
+[layers.listener]
+allow = ["command", "query", "aggregate", "error"]
+
+[layers.infrastructure]
+allow = ["entity", "port", "error", "query"]
+
+[layers.event_register]
+allow = ["listener", "infrastructure"]
+
+[layers.config]
+allow = []
+
+[shared]
+deny_services = true
