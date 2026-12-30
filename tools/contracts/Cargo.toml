@@ -1,0 +1,18 @@
+[package]
+name = "bybit-contract-tests"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[[test]]
+name = "market"
+path = "tests/market.rs"
+
+[dev-dependencies]
+bybit-api = { path = "../../infra/bybit-sdk" }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "net", "io-util", "time"] }
+
+[profile.dev]
+debug = 0

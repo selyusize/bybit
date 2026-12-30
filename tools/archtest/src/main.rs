@@ -24,6 +24,9 @@ struct Args {
     /// Пути в конфигурации считаются от каталога файла.
     #[arg(long, default_value = "archtest.toml")]
     config: PathBuf,
+    /// Вывести пути Cargo.toml сервисов и библиотек для сборки.
+    #[arg(long)]
+    list_manifests: bool,
 }
 
 #[derive(Default)]
@@ -54,12 +57,13 @@ impl Report {
                 path.display()
             );
         }
-        println!("Нарушений архитектуры: {}", self.issues.len());
+        eprintln!("Нарушений архитектуры: {}", self.issues.len());
         ExitCode::from(u8::from(!self.issues.is_empty()))
     }
 }
 
-fn run(path: PathBuf) -> Result<ExitCode> {
+fn run(args: Args) -> Result<ExitCode> {
+    let path = args.config;
     let path = path
         .canonicalize()
         .with_context(|| format!("Конфигурация {}", path.display()))?;
@@ -68,6 +72,15 @@ fn run(path: PathBuf) -> Result<ExitCode> {
     env::set_current_dir(path.parent().context("Нет каталога конфигурации")?)?;
     let mut report = Report::default();
     let packages = project::discover(&config, &mut report)?;
+    if args.list_manifests {
+        if !report.issues.is_empty() {
+            return Ok(report.finish());
+        }
+        for package in packages {
+            println!("{}", package.dir.join("Cargo.toml").display());
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     for package in &packages {
         println!("Проверка {}", package.dir.display());
         package.dependencies(&packages, &config, &mut report);
@@ -78,7 +91,7 @@ fn run(path: PathBuf) -> Result<ExitCode> {
 }
 
 fn main() -> ExitCode {
-    run(Args::parse().config).unwrap_or_else(|err| {
+    run(Args::parse()).unwrap_or_else(|err| {
         eprintln!("Проверка не завершена: {err:#}");
         ExitCode::from(2)
     })

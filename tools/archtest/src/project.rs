@@ -136,7 +136,7 @@ pub fn discover(config: &Config, report: &mut Report) -> Result<Vec<Package>> {
                     .iter()
                     .all(|f| f.file_name() == ".git" || f.file_name() == ".gitkeep")
             {
-                println!("Пропуск {} (только .gitkeep)", dir.display());
+                eprintln!("Пропуск {} (только .gitkeep)", dir.display());
                 continue;
             }
             report.error(

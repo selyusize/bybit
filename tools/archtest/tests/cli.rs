@@ -499,3 +499,31 @@ fn aggregate_is_read_only_and_cannot_be_called_from_a_fetcher() {
         "{log}"
     );
 }
+
+#[test]
+fn manifest_list_is_machine_readable_and_excludes_placeholders() {
+    let r = Repo::new();
+    r.package("stopper", "");
+    r.package("shared/telemetry", "");
+    let list = || {
+        Command::new(env!("CARGO_BIN_EXE_archtest"))
+            .current_dir(r.0.path())
+            .arg("--list-manifests")
+            .output()
+            .unwrap()
+    };
+    let output = list();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "stopper/Cargo.toml\nshared/telemetry/Cargo.toml\n"
+    );
+    r.put("hunters/whales/src/main.rs", "fn main() {}");
+    let broken = list();
+    assert!(!broken.status.success());
+    assert!(broken.stdout.is_empty());
+}
