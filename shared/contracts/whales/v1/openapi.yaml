@@ -44,6 +44,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '409':
           $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
         '500':
           $ref: '#/components/responses/Internal'
         '503':
@@ -146,6 +148,7 @@ components:
     bearerAuth:
       type: http
       scheme: bearer
+      description: Locally provisioned 256-bit opaque token encoded as 64 hexadecimal characters.
   responses:
     BadRequest:
       description: Invalid JSON, unsupported fields, invalid parameters or declaration.
@@ -155,6 +158,11 @@ components:
             $ref: '#/components/schemas/Error'
     Unauthorized:
       description: Missing or invalid authentication.
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+            const: Bearer
       content:
         application/json:
           schema:
@@ -167,6 +175,12 @@ components:
             $ref: '#/components/schemas/Error'
     NotFound:
       description: Requested record not found.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    PayloadTooLarge:
+      description: Request exceeds the 16 KiB JSON body limit.
       content:
         application/json:
           schema:
