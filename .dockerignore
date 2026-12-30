@@ -1,0 +1,10 @@
+**
+!hunters/
+!hunters/whales/
+!hunters/whales/Cargo.toml
+!hunters/whales/Cargo.lock
+!hunters/whales/Dockerfile
+!hunters/whales/config/
+!hunters/whales/config/observation.toml
+!hunters/whales/src/
+!hunters/whales/src/**
