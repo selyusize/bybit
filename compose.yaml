@@ -5,6 +5,7 @@ services:
       context: .
       dockerfile: hunters/whales/Dockerfile
     environment:
+      BYBIT_HISTORY_ROOT: /history
       WHALES_LIVE: /history/live
       WHALES_BUDGET_GB: ${BYBIT_HISTORY_BUDGET_GB:?Set BYBIT_HISTORY_BUDGET_GB}
       WHALES_RUN_SECONDS: ${WHALES_RUN_SECONDS:-259200}
@@ -12,6 +13,12 @@ services:
       - type: bind
         source: ${BYBIT_HISTORY_ROOT:?Set BYBIT_HISTORY_ROOT}/live
         target: /history/live
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${BYBIT_HISTORY_ROOT:?Set BYBIT_HISTORY_ROOT}/archives
+        target: /history/archives
+        read_only: true
         bind:
           create_host_path: false
     read_only: true
