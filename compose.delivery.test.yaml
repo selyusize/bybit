@@ -1,0 +1,12 @@
+services:
+  whales-postgres:
+    environment:
+      POSTGRES_DB: whales_test_delivery
+    ports:
+      - "127.0.0.1::5432"
+  whales-nats:
+    ports:
+      - "127.0.0.1::4222"
+networks:
+  whales-delivery:
+    internal: false
