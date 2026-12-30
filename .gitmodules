@@ -4,3 +4,6 @@
 [submodule "infra/bybit-sdk"]
 	path = infra/bybit-sdk
 	url = https://github.com/bybit-exchange/bybit-rust-api.git
+[submodule "hunters/whales"]
+	path = hunters/whales
+	url = https://github.com/selyusize/whales-hunter.git
