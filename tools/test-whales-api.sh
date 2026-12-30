@@ -23,5 +23,6 @@ stack up -d --wait --wait-timeout 90 whales-postgres
 
 pg_address=$(stack port whales-postgres 5432)
 case "$pg_address" in 127.0.0.1:*) ;; *) exit 2 ;; esac
+export WHALES_TEST_PG_DSN="host=127.0.0.1 port=${pg_address##*:} user=whales_owner dbname=whales_test_delivery password=$WHALES_DB_OWNER_PASSWORD"
 export WHALES_TEST_PG_APP_DSN="host=127.0.0.1 port=${pg_address##*:} user=whales_app dbname=whales_test_delivery password=$WHALES_DB_APP_PASSWORD"
 cargo test --locked --manifest-path hunters/whales/Cargo.toml --test subscriptions_http_postgres -- --ignored --nocapture
