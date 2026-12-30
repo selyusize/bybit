@@ -1,0 +1,100 @@
+{
+  "missing": [
+    "received_at",
+    "BT",
+    "orderbook"
+  ],
+  "parameters": {
+    "large_usdt": "100000",
+    "dominance_percent": 80,
+    "quantile_per_mille": 999,
+    "cooldown_seconds": 30,
+    "price_offsets_seconds": [
+      1,
+      6
+    ],
+    "move_bps": 5
+  },
+  "days": [
+    {
+      "symbol": "BTCUSDT",
+      "date": "2026-12-20",
+      "sha256": "30759a7eaf41fc86435a4c9634a0c9bf552b52bd2147629042e90b6be0b611ab",
+      "rows": 2633511,
+      "p999_trade": "78627.3600",
+      "large_trades": 1671,
+      "qualifying_seconds": 4250,
+      "missed_seconds": 3749
+    },
+    {
+      "symbol": "BTCUSDT",
+      "date": "2026-12-21",
+      "sha256": "1f06b678c8690ecc69c4c8dd4f38674303daf3390ae4408f9b631cfdee304a09",
+      "rows": 3094947,
+      "p999_trade": "75712.41000",
+      "large_trades": 1613,
+      "qualifying_seconds": 6269,
+      "missed_seconds": 5640
+    },
+    {
+      "symbol": "ETHUSDT",
+      "date": "2026-12-20",
+      "sha256": "93398f50ff668fccaf09af8e6528b89364d007f840187b2332367d98ed5d2b38",
+      "rows": 1481262,
+      "p999_trade": "57396.7500",
+      "large_trades": 473,
+      "qualifying_seconds": 1688,
+      "missed_seconds": 1475
+    },
+    {
+      "symbol": "ETHUSDT",
+      "date": "2026-12-21",
+      "sha256": "d57005ea6a253f8ae3c7597175998797c91522f0b4d8ca42b1ddd9248e95bde4",
+      "rows": 1587781,
+      "p999_trade": "57692.896",
+      "large_trades": 567,
+      "qualifying_seconds": 2230,
+      "missed_seconds": 1975
+    }
+  ],
+  "pilots": [
+    {
+      "symbol": "BTCUSDT",
+      "date": "2026-12-21",
+      "trained_on": "2026-12-20",
+      "single": {
+        "threshold": "422690.90000",
+        "episodes": 83,
+        "with_flow": 4,
+        "against_flow": 7
+      },
+      "net": {
+        "threshold": "2235934.22330",
+        "episodes": 72,
+        "with_flow": 6,
+        "against_flow": 8
+      },
+      "starts": 86394,
+      "moves": 2790
+    },
+    {
+      "symbol": "ETHUSDT",
+      "date": "2026-12-21",
+      "trained_on": "2026-12-20",
+      "single": {
+        "threshold": "167220.3419",
+        "episodes": 105,
+        "with_flow": 5,
+        "against_flow": 5
+      },
+      "net": {
+        "threshold": "1013809.1029",
+        "episodes": 67,
+        "with_flow": 10,
+        "against_flow": 8
+      },
+      "starts": 86394,
+      "moves": 3685
+    }
+  ]
+}
