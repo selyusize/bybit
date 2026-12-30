@@ -1,0 +1,406 @@
+openapi: 3.1.0
+info:
+  title: Whales observation API
+  version: 1.0.0
+  description: Authorised observation and subscription management. No order placement.
+servers:
+  - url: /api/v1
+security:
+  - bearerAuth: []
+paths:
+  /subscriptions/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/TopicToken'
+    put:
+      operationId: setSubscription
+      description: >-
+        The owner comes from the authenticated identity, never from the body.
+        Identical normalised specs return the existing revision even when the expected revision is stale.
+        A change requires the current desired revision, or zero when creating.
+        A successful response is not proof of application; applied_revision is null until confirmed.
+        Cross-market and position-change require an authorised shadow principal.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PutSubscription'
+      responses:
+        '200':
+          description: Desired declaration persisted or returned unchanged.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Subscription'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    get:
+      operationId: getSubscription
+      description: Current desired and applied revisions and known instrument state, limited to the owner.
+      responses:
+        '200':
+          description: Subscription state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Subscription'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /observations:
+    get:
+      operationId: listObservations
+      description: Only observations available to authorised subscriptions; newest first, stable opaque cursor.
+      parameters:
+        - name: symbol
+          in: query
+          required: true
+          schema:
+            $ref: '#/components/schemas/TopicToken'
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+        - name: cursor
+          in: query
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 2048
+      responses:
+        '200':
+          description: Observation page.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ObservationPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /observations/{id}:
+    get:
+      operationId: getObservation
+      description: >-
+        Historical snapshot at the time of the decision, not reconstructed from today's subscription,
+        profile or market status. Only authorised callers can read the original evidence references.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ObservationId'
+      responses:
+        '200':
+          description: Observation and historical evidence.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ObservationOverview'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  responses:
+    BadRequest:
+      description: Invalid JSON, unsupported fields, invalid parameters or declaration.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthorized:
+      description: Missing or invalid authentication.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Forbidden:
+      description: Principal lacks permission.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: Requested record not found.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Conflict:
+      description: Desired state differs and expected revision is stale.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Internal:
+      description: Internal error without implementation details.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unavailable:
+      description: A necessary dependency is temporarily unavailable.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    TopicToken:
+      type: string
+      pattern: '^[A-Za-z0-9_-]+$'
+      minLength: 1
+      maxLength: 128
+    ObservationId:
+      type: string
+      pattern: '^observation-[a-f0-9]{64}$'
+    Revision:
+      type: integer
+      minimum: 1
+      maximum: 9223372036854775807
+    Venue:
+      type: string
+      enum: [bybit, binance, coinbase, hyperliquid]
+    Market:
+      type: string
+      enum: [linear, spot, perpetual]
+    EventType:
+      type: string
+      enum:
+        - observation.flow_burst.v1
+        - observation.large_trade.v1
+        - observation.stream_status.v1
+        - observation.cross_market.v1
+        - observation.position_change.v1
+    Spec:
+      type: object
+      additionalProperties: false
+      required: [enabled, venue, market, symbols, profile, events, required_quality, max_age_ms]
+      properties:
+        enabled:
+          type: boolean
+        venue:
+          $ref: '#/components/schemas/Venue'
+        market:
+          $ref: '#/components/schemas/Market'
+        symbols:
+          type: array
+          minItems: 1
+          maxItems: 32
+          description: ASCII case folded to uppercase, sorted and deduplicated; only supported venue-market-symbol combinations are accepted.
+          items:
+            $ref: '#/components/schemas/TopicToken'
+        profile:
+          $ref: '#/components/schemas/TopicToken'
+        events:
+          type: array
+          minItems: 1
+          maxItems: 16
+          description: Sorted and deduplicated. Stream status is not suppressed by the required quality filter.
+          items:
+            $ref: '#/components/schemas/EventType'
+        required_quality:
+          type: string
+          enum: [complete, degraded]
+        max_age_ms:
+          type: integer
+          minimum: 1
+          maximum: 86400000
+    PutSubscription:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, spec]
+      properties:
+        expected_revision:
+          type: integer
+          minimum: 0
+          maximum: 9223372036854775807
+        spec:
+          $ref: '#/components/schemas/Spec'
+      examples:
+        - expected_revision: 0
+          spec:
+            enabled: true
+            venue: bybit
+            market: linear
+            symbols: [BTCUSDT, ETHUSDT]
+            profile: flow-1s-v1
+            events: [observation.flow_burst.v1, observation.stream_status.v1]
+            required_quality: complete
+            max_age_ms: 2000
+    InstrumentStatus:
+      type: object
+      additionalProperties: false
+      required: [symbol, state, last_successful_frame, reason]
+      properties:
+        symbol:
+          $ref: '#/components/schemas/TopicToken'
+        state:
+          type: string
+          enum: [pending_application, desired_disabled, connecting, warming_up, complete, degraded, stale, gap, recovering, disabled]
+        last_successful_frame:
+          type: [string, 'null']
+          format: date-time
+        reason:
+          type: [string, 'null']
+    Subscription:
+      type: object
+      additionalProperties: false
+      required: [id, desired_revision, applied_revision, spec, instruments]
+      properties:
+        id:
+          $ref: '#/components/schemas/TopicToken'
+        desired_revision:
+          $ref: '#/components/schemas/Revision'
+        applied_revision:
+          oneOf:
+            - $ref: '#/components/schemas/Revision'
+            - type: 'null'
+        spec:
+          $ref: '#/components/schemas/Spec'
+        instruments:
+          type: array
+          items:
+            $ref: '#/components/schemas/InstrumentStatus'
+    Event:
+      oneOf:
+        - $ref: flow-burst.schema.json
+        - $ref: large-trade.schema.json
+        - $ref: stream-status.schema.json
+        - $ref: cross-market.schema.json
+        - $ref: position-change.schema.json
+    Observation:
+      type: object
+      additionalProperties: false
+      required: [observation_id, event]
+      properties:
+        observation_id:
+          $ref: '#/components/schemas/ObservationId'
+        event:
+          $ref: '#/components/schemas/Event'
+    ObservationPage:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/Observation'
+        next_cursor:
+          type: [string, 'null']
+    HistoricalDeclaration:
+      type: object
+      additionalProperties: false
+      required: [id, revision, spec]
+      properties:
+        id:
+          $ref: '#/components/schemas/TopicToken'
+        revision:
+          $ref: '#/components/schemas/Revision'
+        spec:
+          $ref: '#/components/schemas/Spec'
+    HistoricalSource:
+      type: object
+      additionalProperties: false
+      required: [venue, market, symbol, channel, quality, last_successful_frame, reason]
+      properties:
+        venue:
+          $ref: '#/components/schemas/Venue'
+        market:
+          $ref: '#/components/schemas/Market'
+        symbol:
+          $ref: '#/components/schemas/TopicToken'
+        channel:
+          type: string
+          enum: [all, trades, book, ticker, liquidations, heartbeat]
+        quality:
+          type: string
+          enum: [complete, degraded, warming_up, stale, gap, recovering, connecting]
+        last_successful_frame:
+          type: [string, 'null']
+          format: date-time
+        reason:
+          type: [string, 'null']
+    ObservationOverview:
+      type: object
+      additionalProperties: false
+      required: [observation, declaration, calculation_parameters, source_states, evidence_refs]
+      properties:
+        observation:
+          $ref: '#/components/schemas/Observation'
+        declaration:
+          $ref: '#/components/schemas/HistoricalDeclaration'
+        calculation_parameters:
+          description: Immutable profile parameters used at the time; numeric quantities encoded as decimal strings.
+          type: object
+          additionalProperties:
+            type: string
+        source_states:
+          type: array
+          items:
+            $ref: '#/components/schemas/HistoricalSource'
+        evidence_refs:
+          type: array
+          items:
+            type: string
+            minLength: 1
+    Error:
+      type: object
+      additionalProperties: false
+      required: [code, message, request_id]
+      properties:
+        code:
+          type: string
+          minLength: 1
+        message:
+          type: string
+          minLength: 1
+        request_id:
+          type: string
+          minLength: 1

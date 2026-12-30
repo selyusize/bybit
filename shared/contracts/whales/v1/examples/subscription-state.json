@@ -1,0 +1,35 @@
+{
+  "id": "risk-watch",
+  "desired_revision": 1,
+  "applied_revision": null,
+  "spec": {
+    "enabled": true,
+    "venue": "bybit",
+    "market": "linear",
+    "symbols": [
+      "BTCUSDT",
+      "ETHUSDT"
+    ],
+    "profile": "flow-1s-v1",
+    "events": [
+      "observation.flow_burst.v1",
+      "observation.stream_status.v1"
+    ],
+    "required_quality": "complete",
+    "max_age_ms": 2000
+  },
+  "instruments": [
+    {
+      "symbol": "BTCUSDT",
+      "state": "pending_application",
+      "last_successful_frame": null,
+      "reason": "revision_not_applied"
+    },
+    {
+      "symbol": "ETHUSDT",
+      "state": "pending_application",
+      "last_successful_frame": null,
+      "reason": "revision_not_applied"
+    }
+  ]
+}
