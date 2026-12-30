@@ -1,0 +1,14 @@
+# Подключается явно поверх compose.yaml. Каждому запуску нужен новый ID.
+services:
+  whales:
+    environment:
+      WHALES_RESEARCH_PROFILES: /run/whales/profiles.json
+      WHALES_RESEARCH_JOURNAL: /history/live/${WHALES_RESEARCH_RUN_ID:?Set WHALES_RESEARCH_RUN_ID}.control.ndjson
+      WHALES_JOURNAL_PART_BYTES: ${WHALES_JOURNAL_PART_BYTES:-134217728}
+    volumes:
+      - type: bind
+        source: ${WHALES_RESEARCH_PROFILE_FILE:?Set WHALES_RESEARCH_PROFILE_FILE}
+        target: /run/whales/profiles.json
+        read_only: true
+        bind:
+          create_host_path: false
