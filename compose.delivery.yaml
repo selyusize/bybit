@@ -10,10 +10,11 @@ services:
     volumes:
       - whales-postgres:/var/lib/postgresql/data
       - ./hunters/whales/migrations/001_observations.sql:/docker-entrypoint-initdb.d/001_observations.sql:ro
-      - ./infra/delivery/postgres-permissions.sh:/docker-entrypoint-initdb.d/002_permissions.sh:ro
+      - ./hunters/whales/migrations/002_subscriptions.sql:/docker-entrypoint-initdb.d/002_subscriptions.sql:ro
+      - ./infra/delivery/postgres-permissions.sh:/docker-entrypoint-initdb.d/003_permissions.sh:ro
     networks: [whales-delivery]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" && PGPASSWORD=\"$$POSTGRES_PASSWORD\" psql -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" -Atqc \"SELECT to_regclass('whales.outbox') IS NOT NULL AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname='whales_app')\" | grep -qx t"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" && PGPASSWORD=\"$$POSTGRES_PASSWORD\" psql -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" -Atqc \"SELECT to_regclass('whales.outbox') IS NOT NULL AND to_regclass('whales.subscription_revisions') IS NOT NULL AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname='whales_app')\" | grep -qx t"]
       interval: 5s
       timeout: 3s
       retries: 20

@@ -281,7 +281,7 @@ components:
           $ref: '#/components/schemas/TopicToken'
         state:
           type: string
-          enum: [pending_application, desired_disabled, connecting, warming_up, complete, degraded, stale, gap, recovering, disabled]
+          enum: [pending_application, desired_disabled, connecting, warming_up, complete, degraded, stale, gap, recovering, disabled, unknown]
         last_successful_frame:
           type: [string, 'null']
           format: date-time

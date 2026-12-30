@@ -75,6 +75,12 @@ validator("Subscription").validate(state)
 wrong = deepcopy(state)
 wrong["applied_revision"] = 0
 assert not validator("Subscription").is_valid(wrong)
+known = deepcopy(state)
+known["applied_revision"] = known["desired_revision"]
+for instrument in known["instruments"]:
+    instrument.update(state="unknown", reason="instrument_state_unavailable")
+validator("Subscription").validate(known)
+
 
 for name in ("flow-burst", "large-trade", "stream-status", "cross-market", "position-change"):
     event = json.loads((root / "examples" / f"{name}.json").read_text())
