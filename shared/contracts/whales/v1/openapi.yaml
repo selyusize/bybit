@@ -75,7 +75,11 @@ paths:
   /observations:
     get:
       operationId: listObservations
-      description: Only observations available to authorised subscriptions; newest first, stable opaque cursor.
+      description: >-
+        Only observations with immutable historical context and a prepared delivery available to the
+        authorised principal. Pending and legacy context-free observations are not exposed. One result
+        per observation; newest first, with descending observation ID as a tie-breaker. Cursor is
+        scoped to owner, shadow permission and symbol, and is not an authorization credential.
       parameters:
         - name: symbol
           in: query
@@ -118,6 +122,7 @@ paths:
       description: >-
         Historical snapshot at the time of the decision, not reconstructed from today's subscription,
         profile or market status. Only authorised callers can read the original evidence references.
+        Unknown, inaccessible, unprepared and context-free observations return 404.
       parameters:
         - name: id
           in: path
