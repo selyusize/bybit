@@ -1,0 +1,23 @@
+{
+  "event_id": "obs-42-stream-status",
+  "type": "observation.stream_status.v1",
+  "source": "whales",
+  "trace_id": "trace-42",
+  "occurred_at": "2026-12-21T10:00:01.000Z",
+  "received_at": "2026-12-21T10:00:01.210Z",
+  "published_at": "2026-12-21T10:00:01.770Z",
+  "data": {
+    "subscription_id": "risk-watch",
+    "applied_revision": 1,
+    "profile": "flow-1s-v1",
+    "venue": "bybit",
+    "market": "linear",
+    "symbol": "BTCUSDT",
+    "expires_at": "2026-12-21T10:00:03.000Z",
+    "quality": "gap",
+    "channel": "trades",
+    "session_id": "session-42",
+    "last_received_at": "2026-12-21T10:00:00.900Z",
+    "reason": "sequence-gap"
+  }
+}

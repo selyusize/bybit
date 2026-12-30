@@ -1,0 +1,381 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "observation.cross_market.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "type": {
+      "const": "observation.cross_market.v1"
+    },
+    "source": {
+      "const": "whales"
+    },
+    "trace_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "received_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "published_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "data": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "subscription_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "maxLength": 128
+        },
+        "applied_revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "profile": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "maxLength": 128
+        },
+        "venue": {
+          "type": "string",
+          "enum": [
+            "bybit",
+            "binance",
+            "coinbase",
+            "hyperliquid"
+          ]
+        },
+        "market": {
+          "type": "string",
+          "enum": [
+            "linear",
+            "spot",
+            "perpetual"
+          ]
+        },
+        "symbol": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "maxLength": 128
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "base": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "maxLength": 128
+        },
+        "target_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "insufficient_data",
+            "local",
+            "derivatives_aligned",
+            "spot_confirmed",
+            "derivatives_and_spot",
+            "divergent"
+          ]
+        },
+        "cutoff": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "venue": {
+                "type": "string",
+                "enum": [
+                  "bybit",
+                  "binance",
+                  "coinbase",
+                  "hyperliquid"
+                ]
+              },
+              "provider": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "market": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "linear",
+                      "spot",
+                      "perpetual"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "quote": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "quality": {
+                "type": "string",
+                "enum": [
+                  "ready",
+                  "missing",
+                  "unavailable",
+                  "conflict"
+                ]
+              },
+              "age_ms": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": -9223372036854775808,
+                    "maximum": 9223372036854775807
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "lag_exchange_ms": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": -9223372036854775808,
+                    "maximum": 9223372036854775807
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "lead_available_ms": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": -9223372036854775808,
+                    "maximum": 9223372036854775807
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "full_preceding_coverage": {
+                "type": "boolean"
+              },
+              "ordering_uncertain": {
+                "type": "boolean"
+              },
+              "clock_uncertainty_ms": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 18446744073709551615
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "impulse_id": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "percentile": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                    "maxLength": 31
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "mid_move_bps": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                    "maxLength": 31
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "dominance": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                    "maxLength": 31
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "duplicate_providers": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 18446744073709551615
+              },
+              "preceding_250ms": {
+                "type": "boolean"
+              },
+              "preceding_1s": {
+                "type": "boolean"
+              },
+              "preceding_5s": {
+                "type": "boolean"
+              },
+              "taker_side": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "Buy",
+                      "Sell"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "venue",
+              "provider",
+              "market",
+              "quote",
+              "quality",
+              "age_ms",
+              "lag_exchange_ms",
+              "lead_available_ms",
+              "full_preceding_coverage",
+              "ordering_uncertain",
+              "clock_uncertainty_ms",
+              "impulse_id",
+              "percentile",
+              "mid_move_bps",
+              "dominance",
+              "duplicate_providers",
+              "preceding_250ms",
+              "preceding_1s",
+              "preceding_5s",
+              "taker_side"
+            ]
+          },
+          "minItems": 1
+        },
+        "quality": {
+          "type": "string",
+          "enum": [
+            "complete",
+            "degraded",
+            "warming_up",
+            "stale",
+            "gap",
+            "recovering",
+            "connecting"
+          ]
+        },
+        "evidence_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "independent_confirmations": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": [
+        "subscription_id",
+        "applied_revision",
+        "profile",
+        "venue",
+        "market",
+        "symbol",
+        "expires_at",
+        "base",
+        "target_id",
+        "kind",
+        "cutoff",
+        "sources",
+        "quality",
+        "evidence_ref",
+        "independent_confirmations"
+      ]
+    }
+  },
+  "required": [
+    "event_id",
+    "type",
+    "source",
+    "trace_id",
+    "occurred_at",
+    "received_at",
+    "published_at",
+    "data"
+  ]
+}

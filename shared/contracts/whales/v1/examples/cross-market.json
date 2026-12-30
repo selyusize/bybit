@@ -1,0 +1,49 @@
+{
+  "event_id": "obs-42-cross-market",
+  "type": "observation.cross_market.v1",
+  "source": "whales",
+  "trace_id": "trace-42",
+  "occurred_at": "2026-12-21T10:00:01.000Z",
+  "received_at": "2026-12-21T10:00:01.210Z",
+  "published_at": "2026-12-21T10:00:01.770Z",
+  "data": {
+    "subscription_id": "shadow-cross",
+    "applied_revision": 1,
+    "profile": "cross-market-1s-v1",
+    "venue": "bybit",
+    "market": "linear",
+    "symbol": "BTCUSDT",
+    "expires_at": "2026-12-21T10:00:03.000Z",
+    "base": "BTC",
+    "target_id": "ep-42",
+    "kind": "spot_confirmed",
+    "cutoff": "2026-12-21T10:00:01.000Z",
+    "quality": "complete",
+    "evidence_ref": "segment-12/830-1060",
+    "sources": [
+      {
+        "venue": "coinbase",
+        "provider": "coinbase-public",
+        "market": "spot",
+        "quote": "USD",
+        "quality": "ready",
+        "age_ms": 30,
+        "lag_exchange_ms": -40,
+        "lead_available_ms": 30,
+        "full_preceding_coverage": true,
+        "ordering_uncertain": false,
+        "clock_uncertainty_ms": 10,
+        "impulse_id": "coinbase-42",
+        "percentile": "0.999",
+        "mid_move_bps": "5",
+        "dominance": "0.8",
+        "duplicate_providers": 0,
+        "preceding_250ms": true,
+        "preceding_1s": true,
+        "preceding_5s": true,
+        "taker_side": "Buy"
+      }
+    ],
+    "independent_confirmations": 1
+  }
+}

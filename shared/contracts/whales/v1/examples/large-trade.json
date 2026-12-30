@@ -1,0 +1,28 @@
+{
+  "event_id": "obs-42-large-trade",
+  "type": "observation.large_trade.v1",
+  "source": "whales",
+  "trace_id": "trace-42",
+  "occurred_at": "2026-12-21T10:00:01.000Z",
+  "received_at": "2026-12-21T10:00:01.210Z",
+  "published_at": "2026-12-21T10:00:01.770Z",
+  "data": {
+    "subscription_id": "risk-watch",
+    "applied_revision": 1,
+    "profile": "flow-1s-v1",
+    "venue": "bybit",
+    "market": "linear",
+    "symbol": "BTCUSDT",
+    "expires_at": "2026-12-21T10:00:03.000Z",
+    "baseline_id": "btc-20261220-v1",
+    "episode_id": "ep-42",
+    "trade_id": "market-trade-42",
+    "taker_side": "Buy",
+    "price": "100000",
+    "qty": "12",
+    "notional_usdt": "1200000",
+    "threshold_usdt": "1000000",
+    "quality": "complete",
+    "evidence_ref": "segment-12/830-830"
+  }
+}

@@ -1,0 +1,164 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "observation.position_change.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "type": {
+      "const": "observation.position_change.v1"
+    },
+    "source": {
+      "const": "whales"
+    },
+    "trace_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "received_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "published_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "data": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "subscription_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "maxLength": 128
+        },
+        "applied_revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "profile": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "maxLength": 128
+        },
+        "venue": {
+          "type": "string",
+          "enum": [
+            "bybit",
+            "binance",
+            "coinbase",
+            "hyperliquid"
+          ]
+        },
+        "market": {
+          "type": "string",
+          "enum": [
+            "linear",
+            "spot",
+            "perpetual"
+          ]
+        },
+        "symbol": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "maxLength": 128
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "account_ref": {
+          "type": "string",
+          "pattern": "^acct-[A-Za-z0-9_-]+$",
+          "maxLength": 128
+        },
+        "before_qty": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 31
+        },
+        "after_qty": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 31
+        },
+        "change_kind": {
+          "type": "string",
+          "enum": [
+            "opened",
+            "increased",
+            "reduced",
+            "closed",
+            "flipped"
+          ]
+        },
+        "observed_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "available_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "evidence_refs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "minItems": 1
+        },
+        "quality": {
+          "type": "string",
+          "enum": [
+            "reconciled"
+          ]
+        }
+      },
+      "required": [
+        "subscription_id",
+        "applied_revision",
+        "profile",
+        "venue",
+        "market",
+        "symbol",
+        "expires_at",
+        "account_ref",
+        "before_qty",
+        "after_qty",
+        "change_kind",
+        "observed_at",
+        "available_at",
+        "evidence_refs",
+        "quality"
+      ]
+    }
+  },
+  "required": [
+    "event_id",
+    "type",
+    "source",
+    "trace_id",
+    "occurred_at",
+    "received_at",
+    "published_at",
+    "data"
+  ]
+}

@@ -1,0 +1,163 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "observation.stream_status.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "type": {
+      "const": "observation.stream_status.v1"
+    },
+    "source": {
+      "const": "whales"
+    },
+    "trace_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "received_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "published_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "data": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "subscription_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "maxLength": 128
+        },
+        "applied_revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "profile": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "maxLength": 128
+        },
+        "venue": {
+          "type": "string",
+          "enum": [
+            "bybit",
+            "binance",
+            "coinbase",
+            "hyperliquid"
+          ]
+        },
+        "market": {
+          "type": "string",
+          "enum": [
+            "linear",
+            "spot",
+            "perpetual"
+          ]
+        },
+        "symbol": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "maxLength": 128
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "quality": {
+          "type": "string",
+          "enum": [
+            "complete",
+            "degraded",
+            "warming_up",
+            "stale",
+            "gap",
+            "recovering",
+            "connecting"
+          ]
+        },
+        "channel": {
+          "type": "string",
+          "enum": [
+            "all",
+            "trades",
+            "book",
+            "ticker",
+            "liquidations",
+            "heartbeat"
+          ]
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "last_received_at": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "subscription_id",
+        "applied_revision",
+        "profile",
+        "venue",
+        "market",
+        "symbol",
+        "expires_at",
+        "quality",
+        "channel",
+        "session_id",
+        "last_received_at",
+        "reason"
+      ]
+    }
+  },
+  "required": [
+    "event_id",
+    "type",
+    "source",
+    "trace_id",
+    "occurred_at",
+    "received_at",
+    "published_at",
+    "data"
+  ]
+}

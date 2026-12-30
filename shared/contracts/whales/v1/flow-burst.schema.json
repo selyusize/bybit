@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "observation.flow_burst.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "type": {
+      "const": "observation.flow_burst.v1"
+    },
+    "source": {
+      "const": "whales"
+    },
+    "trace_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "received_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "published_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "data": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "subscription_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "maxLength": 128
+        },
+        "applied_revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "profile": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "maxLength": 128
+        },
+        "venue": {
+          "type": "string",
+          "enum": [
+            "bybit",
+            "binance",
+            "coinbase",
+            "hyperliquid"
+          ]
+        },
+        "market": {
+          "type": "string",
+          "enum": [
+            "linear",
+            "spot",
+            "perpetual"
+          ]
+        },
+        "symbol": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "maxLength": 128
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "baseline_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "episode_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "window_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "taker_side": {
+          "type": "string",
+          "enum": [
+            "Buy",
+            "Sell"
+          ]
+        },
+        "buy_usdt": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 31
+        },
+        "sell_usdt": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 31
+        },
+        "net_usdt": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 31
+        },
+        "threshold_usdt": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 31
+        },
+        "trade_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "quality": {
+          "type": "string",
+          "enum": [
+            "complete",
+            "degraded",
+            "warming_up",
+            "stale",
+            "gap",
+            "recovering",
+            "connecting"
+          ]
+        },
+        "evidence_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      },
+      "required": [
+        "subscription_id",
+        "applied_revision",
+        "profile",
+        "venue",
+        "market",
+        "symbol",
+        "expires_at",
+        "baseline_id",
+        "episode_id",
+        "window_ms",
+        "taker_side",
+        "buy_usdt",
+        "sell_usdt",
+        "net_usdt",
+        "threshold_usdt",
+        "trade_count",
+        "quality",
+        "evidence_ref"
+      ]
+    }
+  },
+  "required": [
+    "event_id",
+    "type",
+    "source",
+    "trace_id",
+    "occurred_at",
+    "received_at",
+    "published_at",
+    "data"
+  ]
+}

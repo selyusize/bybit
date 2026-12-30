@@ -1,0 +1,29 @@
+{
+  "event_id": "obs-42-flow-burst",
+  "type": "observation.flow_burst.v1",
+  "source": "whales",
+  "trace_id": "trace-42",
+  "occurred_at": "2026-12-21T10:00:01.000Z",
+  "received_at": "2026-12-21T10:00:01.210Z",
+  "published_at": "2026-12-21T10:00:01.770Z",
+  "data": {
+    "subscription_id": "risk-watch",
+    "applied_revision": 1,
+    "profile": "flow-1s-v1",
+    "venue": "bybit",
+    "market": "linear",
+    "symbol": "BTCUSDT",
+    "expires_at": "2026-12-21T10:00:03.000Z",
+    "baseline_id": "btc-20261220-v1",
+    "episode_id": "ep-42",
+    "window_ms": 1000,
+    "taker_side": "Buy",
+    "buy_usdt": "2600000",
+    "sell_usdt": "200000",
+    "net_usdt": "2400000",
+    "threshold_usdt": "2235934.2233",
+    "trade_count": 184,
+    "quality": "complete",
+    "evidence_ref": "segment-12/830-1060"
+  }
+}
