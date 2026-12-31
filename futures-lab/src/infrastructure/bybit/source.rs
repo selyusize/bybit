@@ -1,0 +1,181 @@
+use super::{
+    receipt::{Receipt, digest, record},
+    wire::{Envelope, List, RiskWire, SpecWire, TickerWire},
+};
+use crate::{
+    Error,
+    simulation::{
+        entity::market_snapshot::{MarketInput, Observed, Stamp},
+        port::public_market::Source,
+    },
+};
+use reqwest::{Client, Url};
+use serde::de::DeserializeOwned;
+use std::{path::Path, time::Duration};
+
+const MAX_RESPONSE: usize = 1024 * 1024;
+
+pub(crate) struct PublicSource<'a, C> {
+    client: Client,
+    origin: Url,
+    archive_dir: &'a Path,
+    clock: C,
+}
+
+impl<'a, C: Fn() -> u64 + Send + Sync> PublicSource<'a, C> {
+    pub(crate) fn new(origin: &str, archive_dir: &'a Path, clock: C) -> Result<Self, Error> {
+        let origin = Url::parse(origin).map_err(|_| Error::MarketEndpoint)?;
+        let public = origin.scheme() == "https"
+            && origin.host_str() == Some("api.bybit.com")
+            && origin.port().is_none();
+        let fixture = origin.scheme() == "http"
+            && origin.host_str() == Some("127.0.0.1")
+            && origin.port().is_some();
+        if !(public || fixture)
+            || origin.path() != "/"
+            || origin.query().is_some()
+            || origin.fragment().is_some()
+            || !origin.username().is_empty()
+            || origin.password().is_some()
+        {
+            return Err(Error::MarketEndpoint);
+        }
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|_| Error::MarketTransport)?;
+        Ok(Self {
+            client,
+            origin,
+            archive_dir,
+            clock,
+        })
+    }
+
+    async fn request<T: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        symbol: &str,
+    ) -> Result<Observed<Vec<T>>, Error> {
+        let url = self
+            .origin
+            .join(endpoint)
+            .map_err(|_| Error::MarketEndpoint)?;
+        let mut response = self
+            .client
+            .get(url)
+            .query(&[("category", "linear"), ("symbol", symbol)])
+            .send()
+            .await
+            .map_err(|_| Error::MarketTransport)?;
+        let status = response.status();
+        let mut body = Vec::new();
+        let mut complete = true;
+        let mut oversize = false;
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) if chunk.len() <= MAX_RESPONSE - body.len() => {
+                    body.extend_from_slice(&chunk)
+                }
+                Ok(Some(chunk)) => {
+                    body.extend_from_slice(&chunk[..MAX_RESPONSE - body.len()]);
+                    complete = false;
+                    oversize = true;
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        let received_at_ms = (self.clock)();
+        let raw_sha256 = digest(&body);
+        let receipt = record(
+            self.archive_dir,
+            &Receipt {
+                version: 1,
+                endpoint,
+                category: "linear",
+                symbol,
+                origin: self.origin.as_str(),
+                status: status.as_u16(),
+                received_at_ms,
+                complete,
+                body_sha256: raw_sha256.clone(),
+                body: &body,
+            },
+        )?;
+        if oversize {
+            return Err(Error::MarketResponseTooLarge);
+        }
+        if !complete {
+            return Err(Error::MarketTransport);
+        }
+        if !status.is_success() {
+            return Err(Error::MarketHttp(status.as_u16()));
+        }
+        let envelope: Envelope = serde_json::from_slice(&body).map_err(|_| Error::MarketDecode)?;
+        if envelope.ret_code != 0 {
+            return Err(Error::MarketApi(envelope.ret_code));
+        }
+        let raw_result = envelope.result.ok_or(Error::MarketDecode)?;
+        let list: List<T> =
+            serde_json::from_str(raw_result.get()).map_err(|_| Error::MarketDecode)?;
+        if !list.next_page_cursor.is_empty() {
+            return Err(Error::IncompleteMarket);
+        }
+        Ok(Observed {
+            category: list.category,
+            value: list.list,
+            stamp: Stamp {
+                effective_at_ms: envelope.time.ok_or(Error::MarketDecode)?,
+                available_at_ms: received_at_ms,
+                raw_sha256,
+                receipt,
+            },
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl<C: Fn() -> u64 + Send + Sync> Source for PublicSource<'_, C> {
+    async fn read(&self, symbol: &str) -> Result<MarketInput, Error> {
+        let spec = self
+            .request::<SpecWire>("/v5/market/instruments-info", symbol)
+            .await?;
+        let ticker = self
+            .request::<TickerWire>("/v5/market/tickers", symbol)
+            .await?;
+        let tiers = self
+            .request::<RiskWire>("/v5/market/risk-limit", symbol)
+            .await?;
+        let [spec_value] = <[_; 1]>::try_from(spec.value).map_err(|_| Error::UnknownInstrument)?;
+        let [ticker_value] = <[_; 1]>::try_from(ticker.value).map_err(|_| Error::InvalidTicker)?;
+        Ok(MarketInput {
+            spec: Observed {
+                category: spec.category,
+                stamp: spec.stamp,
+                value: spec_value.try_into()?,
+            },
+            ticker: Observed {
+                category: ticker.category,
+                stamp: ticker.stamp,
+                value: ticker_value.into(),
+            },
+            tiers: Observed {
+                category: tiers.category,
+                stamp: tiers.stamp,
+                value: tiers
+                    .value
+                    .into_iter()
+                    .map(TryInto::try_into)
+                    .collect::<Result<_, _>>()?,
+            },
+            checked_at_ms: (self.clock)(),
+        })
+    }
+}

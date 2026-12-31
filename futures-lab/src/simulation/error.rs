@@ -14,4 +14,30 @@ pub enum Error {
     InvalidWeeks,
     #[error("Расчёт выходит за пределы представимых десятичных чисел")]
     Arithmetic,
+    #[error("Неизвестный инструмент")]
+    UnknownInstrument,
+    #[error("Некорректная спецификация инструмента")]
+    InvalidInstrument,
+    #[error("Некорректный снимок тикера")]
+    InvalidTicker,
+    #[error("Некорректные уровни риска")]
+    InvalidRiskTier,
+    #[error("Рыночный снимок устарел или имеет некорректное время")]
+    ExpiredSnapshot,
+    #[error("Недопустимый публичный адрес Bybit")]
+    MarketEndpoint,
+    #[error("Ошибка транспорта публичного API")]
+    MarketTransport,
+    #[error("Не удалось сохранить сырой ответ API")]
+    MarketArchive,
+    #[error("Ответ API превышает допустимый размер")]
+    MarketResponseTooLarge,
+    #[error("Публичный API вернул HTTP {0}")]
+    MarketHttp(u16),
+    #[error("Публичный API вернул код {0}")]
+    MarketApi(i64),
+    #[error("Некорректный формат ответа API")]
+    MarketDecode,
+    #[error("Публичный снимок неполон")]
+    IncompleteMarket,
 }

@@ -17,3 +17,20 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<Report, Error> {
         _ => Err(Error::Usage),
     }
 }
+
+pub async fn read_market(
+    origin: &str,
+    archive_dir: &std::path::Path,
+    symbol: &str,
+    max_age_ms: u64,
+    clock: impl Fn() -> u64 + Send + Sync,
+) -> Result<crate::MarketSnapshot, Error> {
+    use crate::{
+        infrastructure::bybit::PublicSource,
+        simulation::command::accept_market::{Command, Handler},
+    };
+    let source = PublicSource::new(origin, archive_dir, clock)?;
+    Handler::new(source)
+        .handle(Command { symbol, max_age_ms })
+        .await
+}
