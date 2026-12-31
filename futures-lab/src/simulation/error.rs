@@ -40,6 +40,18 @@ pub enum Error {
     MarketDecode,
     #[error("Публичный снимок неполон")]
     IncompleteMarket,
+    #[error("Недопустимый диапазон, интервал или размер страницы истории")]
+    InvalidHistoryRange,
+    #[error("История содержит ещё не закрытый бар или некорректное время ответа")]
+    UnclosedHistory,
+    #[error("Нарушена монотонность часов при чтении истории")]
+    HistoryClock,
+    #[error("Некорректная страница исторических свечей")]
+    InvalidHistoryPage,
+    #[error("Пропуск свечи {0} с начала {1} UTC ms")]
+    HistoryGap(&'static str, u64),
+    #[error("Конфликт тела свечи {0} с начала {1} UTC ms")]
+    HistoryConflict(&'static str, u64),
     #[error("Некорректный сценарий первичного расчёта количества")]
     InvalidSizingScenario,
 }

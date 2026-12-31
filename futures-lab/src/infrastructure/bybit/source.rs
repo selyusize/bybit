@@ -1,5 +1,5 @@
 use super::{
-    receipt::{Receipt, digest, record},
+    receipt::{HistoryBounds, Receipt, digest, record},
     wire::{Envelope, List, RiskWire, SpecWire, TickerWire},
 };
 use crate::{
@@ -11,15 +11,27 @@ use crate::{
 };
 use reqwest::{Client, Url};
 use serde::de::DeserializeOwned;
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 const MAX_RESPONSE: usize = 1024 * 1024;
+
+pub(super) struct RawResponse {
+    pub body: Vec<u8>,
+    pub received_at_ms: u64,
+    pub raw_sha256: String,
+    pub receipt: String,
+}
 
 pub(crate) struct PublicSource<'a, C> {
     client: Client,
     origin: Url,
     archive_dir: &'a Path,
     clock: C,
+    last_history_clock: AtomicU64,
 }
 
 impl<'a, C: Fn() -> u64 + Send + Sync> PublicSource<'a, C> {
@@ -42,6 +54,7 @@ impl<'a, C: Fn() -> u64 + Send + Sync> PublicSource<'a, C> {
         }
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(5))
             .build()
@@ -51,25 +64,67 @@ impl<'a, C: Fn() -> u64 + Send + Sync> PublicSource<'a, C> {
             origin,
             archive_dir,
             clock,
+            last_history_clock: AtomicU64::new(0),
         })
     }
 
-    async fn request<T: DeserializeOwned>(
+    pub(super) fn now_ms(&self) -> u64 {
+        (self.clock)()
+    }
+
+    pub(super) fn history_now_ms(&self) -> Result<u64, Error> {
+        let at = self.now_ms();
+        self.check_history_clock(at)?;
+        Ok(at)
+    }
+
+    fn check_history_clock(&self, at: u64) -> Result<(), Error> {
+        if at == 0 || at < self.last_history_clock.fetch_max(at, Ordering::Relaxed) {
+            return Err(Error::HistoryClock);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn get(
         &self,
         endpoint: &str,
         symbol: &str,
-    ) -> Result<Observed<Vec<T>>, Error> {
+        query: &[(&str, &str)],
+        history: Option<HistoryBounds>,
+    ) -> Result<RawResponse, Error> {
         let url = self
             .origin
             .join(endpoint)
             .map_err(|_| Error::MarketEndpoint)?;
-        let mut response = self
-            .client
-            .get(url)
-            .query(&[("category", "linear"), ("symbol", symbol)])
-            .send()
-            .await
-            .map_err(|_| Error::MarketTransport)?;
+        let requested_at_ms = history.map(|_| self.history_now_ms()).transpose()?;
+        let reply = self.client.get(url).query(query).send().await;
+        let mut response = match reply {
+            Ok(response) => response,
+            Err(_) => {
+                if history.is_some() {
+                    let received_at_ms = self.now_ms();
+                    record(
+                        self.archive_dir,
+                        &Receipt {
+                            version: 2,
+                            endpoint,
+                            category: "linear",
+                            symbol,
+                            origin: self.origin.as_str(),
+                            status: None,
+                            requested_at_ms,
+                            history,
+                            received_at_ms,
+                            complete: false,
+                            body_sha256: digest(&[]),
+                            body: &[],
+                        },
+                    )?;
+                    self.check_history_clock(received_at_ms)?;
+                }
+                return Err(Error::MarketTransport);
+            }
+        };
         let status = response.status();
         let mut body = Vec::new();
         let mut complete = true;
@@ -92,23 +147,31 @@ impl<'a, C: Fn() -> u64 + Send + Sync> PublicSource<'a, C> {
                 }
             }
         }
-        let received_at_ms = (self.clock)();
+        let received_at_ms = self.now_ms();
         let raw_sha256 = digest(&body);
         let receipt = record(
             self.archive_dir,
             &Receipt {
-                version: 1,
+                version: if history.is_some() { 2 } else { 1 },
                 endpoint,
                 category: "linear",
                 symbol,
                 origin: self.origin.as_str(),
-                status: status.as_u16(),
+                status: Some(status.as_u16()),
+                requested_at_ms,
+                history,
                 received_at_ms,
                 complete,
                 body_sha256: raw_sha256.clone(),
                 body: &body,
             },
         )?;
+        if history.is_some() {
+            self.check_history_clock(received_at_ms)?;
+            if !status.is_success() {
+                return Err(Error::MarketHttp(status.as_u16()));
+            }
+        }
         if oversize {
             return Err(Error::MarketResponseTooLarge);
         }
@@ -118,6 +181,32 @@ impl<'a, C: Fn() -> u64 + Send + Sync> PublicSource<'a, C> {
         if !status.is_success() {
             return Err(Error::MarketHttp(status.as_u16()));
         }
+        Ok(RawResponse {
+            body,
+            received_at_ms,
+            raw_sha256,
+            receipt,
+        })
+    }
+
+    async fn request<T: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        symbol: &str,
+    ) -> Result<Observed<Vec<T>>, Error> {
+        let RawResponse {
+            body,
+            received_at_ms,
+            raw_sha256,
+            receipt,
+        } = self
+            .get(
+                endpoint,
+                symbol,
+                &[("category", "linear"), ("symbol", symbol)],
+                None,
+            )
+            .await?;
         let envelope: Envelope = serde_json::from_slice(&body).map_err(|_| Error::MarketDecode)?;
         if envelope.ret_code != 0 {
             return Err(Error::MarketApi(envelope.ret_code));

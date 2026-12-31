@@ -3,3 +3,5 @@ pub(crate) mod goal_scenario_source;
 pub(crate) mod public_market;
 
 pub(crate) mod sizing_scenario_source;
+
+pub(crate) mod history;

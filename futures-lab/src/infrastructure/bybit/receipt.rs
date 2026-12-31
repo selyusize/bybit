@@ -4,6 +4,16 @@ use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::Path;
 
+#[derive(Clone, Copy, Serialize)]
+pub(super) struct HistoryBounds {
+    pub interval_minutes: u16,
+    pub start_ms: u64,
+    pub end_exclusive_ms: u64,
+    pub end_inclusive_ms: u64,
+    pub limit: u16,
+    pub attempt: u8,
+}
+
 #[derive(Serialize)]
 pub(crate) struct Receipt<'a> {
     pub version: u8,
@@ -11,7 +21,11 @@ pub(crate) struct Receipt<'a> {
     pub category: &'static str,
     pub symbol: &'a str,
     pub origin: &'a str,
-    pub status: u16,
+    pub status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) history: Option<HistoryBounds>,
     pub received_at_ms: u64,
     pub complete: bool,
     pub body_sha256: String,

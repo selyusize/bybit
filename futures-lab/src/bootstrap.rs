@@ -61,3 +61,14 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> Result<CliReport, Er
         _ => Err(Error::Usage),
     }
 }
+
+pub async fn read_history(
+    origin: &str,
+    archive_dir: &std::path::Path,
+    request: crate::HistoryRequest<'_>,
+    clock: impl Fn() -> u64 + Send + Sync,
+) -> Result<crate::HistoryReport, Error> {
+    use crate::{infrastructure::bybit::PublicSource, simulation::command::read_history::Handler};
+    let source = PublicSource::new(origin, archive_dir, clock)?;
+    Handler::new(source).handle(request).await
+}
