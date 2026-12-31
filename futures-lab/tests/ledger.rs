@@ -606,3 +606,563 @@ fn arithmetic_overflow_does_not_start_or_mutate_position() {
     assert_eq!(ledger.view().position_epoch, None);
     assert!(!ledger.requires_recovery());
 }
+
+fn settle(epoch: u64, settlement_ms: u64, rate: &str, mark: &str, as_of_ms: u64) -> LedgerEvent {
+    LedgerEvent::SettleFunding {
+        position_epoch: epoch,
+        symbol: "BTCUSDT".into(),
+        settled: futures_lab::SettledFunding {
+            settlement_ms,
+            settled_rate: d(rate),
+            available_at_ms: settlement_ms + 1,
+            receipt: format!("settled-{settlement_ms}.json"),
+        },
+        mark: futures_lab::FundingMark {
+            price: d(mark),
+            effective_at_ms: settlement_ms,
+            available_at_ms: settlement_ms + 1,
+            source_ref: format!("mark-{settlement_ms}"),
+        },
+        fills_complete_through_ms: settlement_ms + 5_000,
+        available_at_ms: as_of_ms,
+    }
+}
+
+#[test]
+fn funding_is_signed_once() {
+    use futures_lab::LedgerOutcome;
+    let dir = tempfile::tempdir().unwrap();
+    let mut long = create_ledger(&dir.path().join("long.ndjson"), spec()).unwrap();
+    let mut short = create_ledger(&dir.path().join("short.ndjson"), spec()).unwrap();
+    let funding = settle(1, 20_000, "0.0001", "2050", 25_001);
+    for (ledger, side, expected) in [
+        (&mut long, PositionSide::Long, d("-0.00205")),
+        (&mut short, PositionSide::Short, d("0.00205")),
+    ] {
+        ledger.apply(open(side)).unwrap();
+        ledger.apply(finish()).unwrap();
+        ledger.apply(funding.clone()).unwrap();
+        assert_eq!(ledger.view().funding_net, expected);
+        let before = ledger.pin();
+        assert_eq!(
+            ledger.apply(funding.clone()).unwrap(),
+            LedgerOutcome::Duplicate { ordinal: 3 }
+        );
+        assert_eq!(ledger.pin(), before);
+        ledger.apply(close("all", "0.01", 30_000)).unwrap();
+    }
+    assert_eq!(long.view().wallet_balance, d("100.97540"));
+    assert_eq!(short.view().wallet_balance, d("98.97950"));
+}
+
+#[test]
+fn negative_rate_reverses_sign_and_multiple_settlements_survive_restart() {
+    use futures_lab::{LedgerOutcome, open_ledger};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.ndjson");
+    let mut ledger = create_ledger(&path, spec()).unwrap();
+    ledger.apply(open(PositionSide::Long)).unwrap();
+    ledger.apply(finish()).unwrap();
+    let first = settle(1, 20_000, "0.0001", "2050", 25_001);
+    let second = settle(1, 45_000, "-0.0002", "2050", 50_001);
+    ledger.apply(first.clone()).unwrap();
+    let pin = ledger.pin();
+    drop(ledger);
+    let mut ledger = open_ledger(&path, Some(&pin)).unwrap();
+    assert_eq!(
+        ledger.apply(first).unwrap(),
+        LedgerOutcome::Duplicate { ordinal: 3 }
+    );
+    ledger.apply(second.clone()).unwrap();
+    assert_eq!(ledger.view().funding_net, d("0.00205"));
+    assert_eq!(
+        ledger.entries()[3].row.funding.as_ref().unwrap().cash_flow,
+        d("0.00410")
+    );
+    assert_eq!(ledger.view().fees_paid, d("0.011"));
+    assert_eq!(ledger.view().realized_pnl, Decimal::ZERO);
+    let pin = ledger.pin();
+    drop(ledger);
+    let mut ledger = open_ledger(&path, Some(&pin)).unwrap();
+    assert_eq!(
+        ledger.apply(second).unwrap(),
+        LedgerOutcome::Duplicate { ordinal: 4 }
+    );
+    ledger.apply(close("all", "0.01", 55_000)).unwrap();
+    assert_eq!(ledger.view().wallet_balance, d("100.97950"));
+    assert_eq!(ledger.entries().last().unwrap().row.version, 2);
+    let sum: Decimal = ledger.entries().iter().map(|e| e.row.cash_delta).sum();
+    assert_eq!(
+        ledger.spec().initial_balance + sum,
+        ledger.view().wallet_balance
+    );
+
+    let mut short = create_ledger(&dir.path().join("short-negative.ndjson"), spec()).unwrap();
+    short.apply(open(PositionSide::Short)).unwrap();
+    short.apply(finish()).unwrap();
+    short
+        .apply(settle(1, 20_000, "-0.0001", "2050", 25_001))
+        .unwrap();
+    assert_eq!(short.view().funding_net, d("-0.00205"));
+}
+
+#[test]
+fn inclusive_boundary_uses_both_quantities_and_worst_cash_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut long = create_ledger(&dir.path().join("long.ndjson"), spec()).unwrap();
+    let mut short = create_ledger(&dir.path().join("short.ndjson"), spec()).unwrap();
+    for (ledger, side, selected, flow) in [
+        (&mut long, PositionSide::Long, d("0.01"), d("-0.00205")),
+        (&mut short, PositionSide::Short, d("0.004"), d("0.00082")),
+    ] {
+        ledger.apply(open(side)).unwrap();
+        ledger.apply(finish()).unwrap();
+        ledger.apply(close("lower", "0.004", 15_000)).unwrap();
+        ledger.apply(close("upper", "0.002", 25_000)).unwrap();
+        ledger
+            .apply(settle(1, 20_000, "0.0001", "2050", 25_002))
+            .unwrap();
+        let allocation = ledger
+            .entries()
+            .last()
+            .unwrap()
+            .row
+            .funding
+            .as_ref()
+            .unwrap();
+        assert_eq!(allocation.boundary_fills, 2);
+        assert_eq!(allocation.quantity_at_settlement, d("0.006"));
+        assert_eq!(allocation.min_quantity, d("0.004"));
+        assert_eq!(allocation.max_quantity, d("0.01"));
+        assert_eq!(allocation.selected_quantity, selected);
+        assert_eq!(allocation.cash_flow, flow);
+        assert_eq!(allocation.cash_if_min_quantity.abs(), d("0.00082"));
+        assert_eq!(allocation.cash_if_max_quantity.abs(), d("0.00205"));
+    }
+}
+
+#[test]
+fn boundary_open_may_be_excluded_and_zero_credit_is_still_booked() {
+    use futures_lab::{LedgerOutcome, open_ledger};
+    let dir = tempfile::tempdir().unwrap();
+    for (side, flow, selected) in [
+        (PositionSide::Long, d("-0.00205"), d("0.01")),
+        (PositionSide::Short, Decimal::ZERO, Decimal::ZERO),
+    ] {
+        let path = dir.path().join(format!("{side:?}.ndjson"));
+        let mut ledger = create_ledger(&path, spec()).unwrap();
+        let mut opening = open(side);
+        if let LedgerEvent::OpenFill {
+            effective_at_ms,
+            available_at_ms,
+            ..
+        } = &mut opening
+        {
+            *effective_at_ms = 25_000;
+            *available_at_ms = 25_001;
+        }
+        let mut finished = finish();
+        if let LedgerEvent::FinishOpening {
+            available_at_ms, ..
+        } = &mut finished
+        {
+            *available_at_ms = 25_002;
+        }
+        ledger.apply(opening).unwrap();
+        ledger.apply(finished).unwrap();
+        let event = settle(1, 20_000, "0.0001", "2050", 25_003);
+        ledger.apply(event.clone()).unwrap();
+        let allocation = ledger.entries()[2].row.funding.as_ref().unwrap();
+        assert_eq!(allocation.min_quantity, Decimal::ZERO);
+        assert_eq!(allocation.max_quantity, d("0.01"));
+        assert_eq!(allocation.quantity_at_settlement, Decimal::ZERO);
+        assert_eq!(allocation.selected_quantity, selected);
+        assert_eq!(allocation.cash_flow, flow);
+        let pin = ledger.pin();
+        drop(ledger);
+        let mut ledger = open_ledger(&path, Some(&pin)).unwrap();
+        assert_eq!(
+            ledger.apply(event).unwrap(),
+            LedgerOutcome::Duplicate { ordinal: 3 }
+        );
+    }
+}
+
+#[test]
+fn fills_outside_window_are_not_ambiguous_and_new_late_fill_is_rejected() {
+    use futures_lab::Error;
+    let dir = tempfile::tempdir().unwrap();
+    let mut ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+    ledger.apply(open(PositionSide::Long)).unwrap();
+    ledger.apply(finish()).unwrap();
+    ledger.apply(close("before", "0.004", 14_999)).unwrap();
+    ledger.apply(close("after", "0.002", 25_001)).unwrap();
+    ledger
+        .apply(settle(1, 20_000, "0.0001", "2050", 25_003))
+        .unwrap();
+    let allocation = ledger
+        .entries()
+        .last()
+        .unwrap()
+        .row
+        .funding
+        .as_ref()
+        .unwrap();
+    assert_eq!(allocation.boundary_fills, 0);
+    assert_eq!(allocation.min_quantity, d("0.006"));
+    assert_eq!(allocation.max_quantity, d("0.006"));
+    assert_eq!(allocation.cash_flow, d("-0.00123"));
+    assert_eq!(ledger.view().open_quantity, d("0.004"));
+
+    let mut other = create_ledger(&dir.path().join("other.ndjson"), spec()).unwrap();
+    other.apply(open(PositionSide::Long)).unwrap();
+    other.apply(finish()).unwrap();
+    other
+        .apply(settle(1, 20_000, "0.0001", "2050", 25_001))
+        .unwrap();
+    let pin = other.pin();
+    let mut late = close("late", "0.001", 25_000);
+    if let LedgerEvent::CloseFill {
+        available_at_ms, ..
+    } = &mut late
+    {
+        *available_at_ms = 26_000;
+    }
+    assert!(matches!(other.apply(late), Err(Error::LedgerClock)));
+    assert_eq!(other.pin(), pin);
+}
+
+#[test]
+fn debit_uses_free_then_own_collateral_and_partial_release_stays_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+    let mut opening = open(PositionSide::Long);
+    if let LedgerEvent::OpenFill { collateral, .. } = &mut opening {
+        *collateral = d("99.96");
+    }
+    ledger.apply(opening).unwrap();
+    ledger.apply(finish()).unwrap();
+    ledger
+        .apply(settle(1, 20_000, "0.01", "2000", 25_001))
+        .unwrap();
+    let a = ledger.entries()[2].row.funding.as_ref().unwrap();
+    assert_eq!(a.cash_flow, d("-0.2"));
+    assert_eq!(a.free_debit, d("0.009"));
+    assert_eq!(a.collateral_debit, d("0.191"));
+    assert_eq!(a.uncovered_debit, Decimal::ZERO);
+    assert!(a.requires_margin_reassessment);
+    assert_eq!(ledger.view().wallet_balance, d("99.789"));
+    assert_eq!(ledger.view().collateral, d("99.769"));
+    assert_eq!(ledger.view().free_balance, Decimal::ZERO);
+    ledger.apply(close("first", "0.004", 30_000)).unwrap();
+    assert_eq!(ledger.view().collateral, d("59.8614"));
+    assert_eq!(ledger.view().free_balance, d("40.31098"));
+    ledger
+        .apply(settle(1, 45_000, "0.5", "20000", 50_001))
+        .unwrap();
+    let a = ledger
+        .entries()
+        .last()
+        .unwrap()
+        .row
+        .funding
+        .as_ref()
+        .unwrap();
+    assert_eq!(a.cash_flow, d("-60"));
+    assert_eq!(a.free_debit, d("40.31098"));
+    assert_eq!(a.collateral_debit, d("19.68902"));
+    assert_eq!(ledger.view().collateral, d("40.17238"));
+    assert_eq!(ledger.view().free_balance, Decimal::ZERO);
+    ledger.apply(close("second", "0.003", 55_000)).unwrap();
+    assert_eq!(ledger.view().collateral, d("20.08619"));
+    ledger.apply(close("third", "0.003", 60_000)).unwrap();
+    assert_eq!(ledger.view().collateral, Decimal::ZERO);
+    assert_eq!(ledger.view().close_reserve, Decimal::ZERO);
+    assert_eq!(ledger.view().wallet_balance, d("40.77745"));
+    assert_eq!(ledger.view().funding_net, d("-60.2"));
+    assert_eq!(ledger.view().fees_paid, d("0.02255"));
+    assert_eq!(ledger.view().realized_pnl, d("1"));
+}
+
+#[test]
+fn unfunded_debit_is_not_clipped_or_hidden_as_liquidation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+    ledger.apply(open(PositionSide::Long)).unwrap();
+    ledger.apply(finish()).unwrap();
+    ledger
+        .apply(settle(1, 20_000, "0.5", "100000", 25_001))
+        .unwrap();
+    let a = ledger.entries()[2].row.funding.as_ref().unwrap();
+    assert_eq!(a.cash_flow, d("-500"));
+    assert_eq!(a.free_debit, d("79.969"));
+    assert_eq!(a.collateral_debit, d("20"));
+    assert_eq!(a.uncovered_debit, d("400.031"));
+    assert!(a.requires_margin_reassessment);
+    assert_eq!(ledger.view().wallet_balance, d("-400.011"));
+    assert_eq!(ledger.view().free_balance, d("-400.031"));
+    assert_eq!(ledger.view().open_quantity, d("0.01"));
+    assert_eq!(ledger.view().position_epoch, Some(1));
+}
+
+#[test]
+fn late_settlement_after_close_does_not_consume_new_epoch_margin() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+    ledger.apply(open(PositionSide::Long)).unwrap();
+    ledger.apply(finish()).unwrap();
+    ledger.apply(close("all", "0.01", 30_000)).unwrap();
+    let old_prefix = ledger.entries().to_vec();
+    let mut next = open(PositionSide::Short);
+    if let LedgerEvent::OpenFill {
+        position_epoch,
+        intent_id,
+        effective_at_ms,
+        available_at_ms,
+        collateral,
+        ..
+    } = &mut next
+    {
+        *position_epoch = 2;
+        *intent_id = "entry-2".into();
+        *effective_at_ms = 40_000;
+        *available_at_ms = 40_001;
+        *collateral = d("100.94");
+    }
+    ledger.apply(next).unwrap();
+    let mut finished = finish();
+    if let LedgerEvent::FinishOpening {
+        position_epoch,
+        intent_id,
+        available_at_ms,
+        ..
+    } = &mut finished
+    {
+        *position_epoch = 2;
+        *intent_id = "entry-2".into();
+        *available_at_ms = 40_002;
+    }
+    ledger.apply(finished).unwrap();
+    ledger
+        .apply(settle(1, 20_000, "0.01", "2000", 40_003))
+        .unwrap();
+    let a = ledger
+        .entries()
+        .last()
+        .unwrap()
+        .row
+        .funding
+        .as_ref()
+        .unwrap();
+    assert_eq!(a.cash_flow, d("-0.2"));
+    assert_eq!(a.collateral_debit, Decimal::ZERO);
+    assert!(a.uncovered_debit > Decimal::ZERO);
+    assert_eq!(ledger.view().collateral, d("100.94"));
+    assert_eq!(ledger.view().position_epoch, Some(2));
+    assert_eq!(ledger.entries()[..old_prefix.len()], old_prefix);
+}
+
+#[test]
+fn different_epochs_in_window_select_single_worst_account_settlement() {
+    use futures_lab::Error;
+    let dir = tempfile::tempdir().unwrap();
+    let mut ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+    ledger.apply(open(PositionSide::Long)).unwrap();
+    ledger.apply(finish()).unwrap();
+    ledger.apply(close("all", "0.01", 19_000)).unwrap();
+    let mut next = open(PositionSide::Short);
+    if let LedgerEvent::OpenFill {
+        position_epoch,
+        intent_id,
+        effective_at_ms,
+        available_at_ms,
+        ..
+    } = &mut next
+    {
+        *position_epoch = 2;
+        *intent_id = "entry-2".into();
+        *effective_at_ms = 21_000;
+        *available_at_ms = 21_001;
+    }
+    ledger.apply(next).unwrap();
+    let event = settle(2, 20_000, "0.0001", "2050", 25_001);
+    ledger.apply(event.clone()).unwrap();
+    let allocation = ledger
+        .entries()
+        .last()
+        .unwrap()
+        .row
+        .funding
+        .as_ref()
+        .unwrap();
+    assert_eq!(allocation.position_epoch, 1);
+    assert_eq!(allocation.cash_flow, d("-0.00205"));
+    assert_eq!(allocation.alternatives.len(), 2);
+    assert_eq!(allocation.alternatives[0].position_epoch, 1);
+    assert_eq!(allocation.alternatives[1].position_epoch, 2);
+    assert_eq!(
+        allocation.alternatives[1].cash_if_max_quantity,
+        d("0.00205")
+    );
+    assert_eq!(allocation.alternatives[1].cash_flow, Decimal::ZERO);
+    let pin = ledger.pin();
+    assert!(matches!(
+        ledger.apply(settle(1, 20_000, "0.0001", "2050", 25_001)),
+        Err(Error::LedgerConflict)
+    ));
+    assert_eq!(
+        ledger.apply(event).unwrap(),
+        futures_lab::LedgerOutcome::Duplicate { ordinal: 5 }
+    );
+    assert_eq!(ledger.pin(), pin);
+}
+
+#[test]
+fn unknown_mark_incomplete_fills_and_conflicting_settlement_are_rejected() {
+    use futures_lab::Error;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.ndjson");
+    let mut ledger = create_ledger(&path, spec()).unwrap();
+    ledger.apply(open(PositionSide::Long)).unwrap();
+    ledger.apply(finish()).unwrap();
+    let before = ledger.pin();
+    let bytes = std::fs::read(&path).unwrap();
+    let good = settle(1, 20_000, "0.0001", "2050", 25_001);
+    let mut wrong = good.clone();
+    if let LedgerEvent::SettleFunding { mark, .. } = &mut wrong {
+        mark.effective_at_ms = 19_999;
+    }
+    assert!(matches!(ledger.apply(wrong), Err(Error::LedgerFunding)));
+    let mut wrong = good.clone();
+    if let LedgerEvent::SettleFunding { mark, .. } = &mut wrong {
+        mark.source_ref.clear();
+    }
+    assert!(matches!(ledger.apply(wrong), Err(Error::LedgerFunding)));
+    let mut wrong = good.clone();
+    if let LedgerEvent::SettleFunding { settled, .. } = &mut wrong {
+        settled.available_at_ms = 25_002;
+    }
+    assert!(matches!(ledger.apply(wrong), Err(Error::LedgerFunding)));
+    let mut wrong = good.clone();
+    if let LedgerEvent::SettleFunding {
+        fills_complete_through_ms,
+        ..
+    } = &mut wrong
+    {
+        *fills_complete_through_ms = 24_999;
+    }
+    assert!(matches!(ledger.apply(wrong), Err(Error::LedgerFunding)));
+    let mut wrong = good.clone();
+    if let LedgerEvent::SettleFunding {
+        fills_complete_through_ms,
+        ..
+    } = &mut wrong
+    {
+        *fills_complete_through_ms = 25_002;
+    }
+    assert!(matches!(ledger.apply(wrong), Err(Error::LedgerFunding)));
+    let mut wrong = good.clone();
+    if let LedgerEvent::SettleFunding { symbol, .. } = &mut wrong {
+        *symbol = "ETHUSDT".into();
+    }
+    assert!(matches!(ledger.apply(wrong), Err(Error::LedgerFunding)));
+    assert!(matches!(
+        ledger.apply(settle(2, 20_000, "0.0001", "2050", 25_001)),
+        Err(Error::LedgerFundingPosition)
+    ));
+    assert_eq!(ledger.pin(), before);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    ledger.apply(good).unwrap();
+    let pin = ledger.pin();
+    assert!(matches!(
+        ledger.apply(settle(1, 20_000, "0.0002", "2050", 25_001)),
+        Err(Error::LedgerConflict)
+    ));
+    assert_eq!(ledger.pin(), pin);
+}
+
+#[test]
+fn actual_t09_v1_journal_bytes_and_pin_are_unchanged_before_v2_append() {
+    use futures_lab::open_ledger;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.ndjson");
+    let legacy = include_bytes!("fixtures/t09-ledger-v1.ndjson");
+    let pin: futures_lab::LedgerPin =
+        serde_json::from_slice(include_bytes!("fixtures/t09-ledger-v1-pin.json")).unwrap();
+    std::fs::write(&path, legacy).unwrap();
+    let mut ledger = open_ledger(&path, Some(&pin)).unwrap();
+    assert_eq!(ledger.pin(), pin);
+    assert_eq!(ledger.view().wallet_balance, d("99.989"));
+    assert_eq!(ledger.view().funding_net, Decimal::ZERO);
+    ledger
+        .apply(settle(1, 20_000, "0.0001", "2050", 25_001))
+        .unwrap();
+    assert_eq!(ledger.entries()[0].row.version, 1);
+    assert_eq!(ledger.entries()[1].row.version, 1);
+    assert_eq!(ledger.entries()[2].row.version, 2);
+    assert!(std::fs::read(&path).unwrap().starts_with(legacy));
+    let after = ledger.pin();
+    let view = ledger.view().clone();
+    drop(ledger);
+    let recovered = open_ledger(&path, Some(&after)).unwrap();
+    assert_eq!(recovered.view(), &view);
+    assert_eq!(recovered.pin(), after);
+}
+
+#[test]
+fn same_funding_then_partial_exit_is_identical_to_full_exit() {
+    use futures_lab::open_ledger;
+    let dir = tempfile::tempdir().unwrap();
+    let mut full = create_ledger(&dir.path().join("full.ndjson"), spec()).unwrap();
+    let path = dir.path().join("partial.ndjson");
+    let mut partial = create_ledger(&path, spec()).unwrap();
+    for ledger in [&mut full, &mut partial] {
+        ledger.apply(open(PositionSide::Long)).unwrap();
+        ledger.apply(finish()).unwrap();
+        ledger
+            .apply(settle(1, 20_000, "0.0001", "2050", 25_001))
+            .unwrap();
+    }
+    full.apply(close("all", "0.01", 30_000)).unwrap();
+    partial.apply(close("first", "0.004", 30_000)).unwrap();
+    let pin = partial.pin();
+    drop(partial);
+    let mut partial = open_ledger(&path, Some(&pin)).unwrap();
+    partial.apply(close("second", "0.006", 40_000)).unwrap();
+    assert_eq!(partial.view(), full.view());
+    assert_eq!(partial.view().wallet_balance, d("100.97540"));
+    assert_eq!(partial.view().funding_net, d("-0.00205"));
+}
+
+#[test]
+fn no_exposure_outside_epoch_and_zero_published_rate_are_distinct() {
+    use futures_lab::Error;
+    let dir = tempfile::tempdir().unwrap();
+    let mut ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+    ledger.apply(open(PositionSide::Long)).unwrap();
+    ledger.apply(finish()).unwrap();
+    ledger.apply(close("all", "0.01", 10_000)).unwrap();
+    let before = ledger.pin();
+    assert!(matches!(
+        ledger.apply(settle(1, 20_000, "0", "2050", 25_001)),
+        Err(Error::LedgerFundingPosition)
+    ));
+    assert_eq!(ledger.pin(), before);
+
+    let mut zero = create_ledger(&dir.path().join("zero.ndjson"), spec()).unwrap();
+    zero.apply(open(PositionSide::Long)).unwrap();
+    zero.apply(finish()).unwrap();
+    zero.apply(settle(1, 20_000, "0", "2050", 25_001)).unwrap();
+    assert_eq!(zero.entries()[2].row.version, 2);
+    assert_eq!(
+        zero.entries()[2]
+            .row
+            .funding
+            .as_ref()
+            .unwrap()
+            .selected_quantity,
+        d("0.01")
+    );
+    assert_eq!(zero.entries()[2].row.cash_delta, Decimal::ZERO);
+    assert_eq!(zero.view().funding_net, Decimal::ZERO);
+}

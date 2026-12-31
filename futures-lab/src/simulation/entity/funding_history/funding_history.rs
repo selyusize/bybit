@@ -1,6 +1,6 @@
 use crate::simulation::entity::market_snapshot::{MarketSnapshot, Stamp};
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize)]
 pub struct FundingEstimate {
@@ -23,7 +23,8 @@ impl FundingEstimate {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SettledFunding {
     pub settlement_ms: u64,
     pub settled_rate: Decimal,

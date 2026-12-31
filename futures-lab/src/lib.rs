@@ -46,6 +46,6 @@ pub use simulation::entity::replay::{
 
 pub use bootstrap::{LedgerSession, create_ledger, open_ledger};
 pub use simulation::entity::ledger::{
-    LedgerEntry, LedgerEvent, LedgerMark, LedgerOutcome, LedgerPin, LedgerRow, LedgerSpec,
-    LedgerView, PositionSide,
+    FundingAllocation, FundingAlternative, FundingMark, LedgerEntry, LedgerEvent, LedgerMark,
+    LedgerOutcome, LedgerPin, LedgerRow, LedgerSpec, LedgerView, PositionSide,
 };

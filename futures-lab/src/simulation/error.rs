@@ -92,6 +92,10 @@ pub enum Error {
     LedgerBusy,
     #[error("Превышен допустимый размер журнала")]
     LedgerLimit,
+    #[error("Некорректное свидетельство расчёта funding, mark или граница полноты fills")]
+    LedgerFunding,
+    #[error("Нет возможной позиции указанного открытия для расчёта funding")]
+    LedgerFundingPosition,
     #[error("Некорректный сценарий первичного расчёта количества")]
     InvalidSizingScenario,
 }

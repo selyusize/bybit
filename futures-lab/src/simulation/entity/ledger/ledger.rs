@@ -1,5 +1,6 @@
 use super::{
     arithmetic::{add, allocate, mul, sub},
+    funding::{self, INCLUDED_WINDOW_MS},
     model::{
         LedgerEntry, LedgerEvent, LedgerMark, LedgerPin, LedgerRow, LedgerSpec, LedgerView,
         PositionSide,
@@ -25,6 +26,7 @@ enum Key {
     Finish(u64, String),
     Mark(u64, String),
     Correction(FillKey, String),
+    Funding(u64),
 }
 
 #[derive(Clone)]
@@ -49,6 +51,7 @@ struct Position {
     closed: Decimal,
     allocated_entry: Decimal,
     released_collateral: Decimal,
+    collateral_base_closed: Decimal,
     released_reserve: Decimal,
     mark: Option<LedgerMark>,
 }
@@ -61,6 +64,9 @@ struct State {
     wallet: Decimal,
     realized: Decimal,
     fees: Decimal,
+    funding_net: Decimal,
+    funding_applied: bool,
+    funding_finalized_through_ms: u64,
     position: Option<Position>,
 }
 
@@ -81,6 +87,7 @@ impl State {
             side: None,
             opening: false,
             mark: None,
+            funding_net: self.funding_net,
         };
         if let Some(position) = &self.position {
             view.collateral = sub(position.collateral, position.released_collateral)?;
@@ -157,6 +164,9 @@ impl Ledger {
             wallet: spec.initial_balance,
             realized: Decimal::ZERO,
             fees: Decimal::ZERO,
+            funding_net: Decimal::ZERO,
+            funding_applied: false,
+            funding_finalized_through_ms: 0,
             position: None,
         };
         let view = state.view()?;
@@ -229,6 +239,7 @@ impl Ledger {
         let mut fee_delta = Decimal::ZERO;
         let mut fee_update = None;
         let mut corrected_ordinal = None;
+        let mut funding_result = None;
         match &event {
             LedgerEvent::OpenFill {
                 position_epoch,
@@ -242,7 +253,9 @@ impl Ledger {
                 effective_at_ms,
                 ..
             } => {
-                if *effective_at_ms < state.last_fill_effective_ms {
+                if *effective_at_ms < state.last_fill_effective_ms
+                    || *effective_at_ms <= state.funding_finalized_through_ms
+                {
                     return Err(Error::LedgerClock);
                 }
                 state.last_fill_effective_ms = *effective_at_ms;
@@ -266,6 +279,7 @@ impl Ledger {
                         closed: Decimal::ZERO,
                         allocated_entry: Decimal::ZERO,
                         released_collateral: Decimal::ZERO,
+                        collateral_base_closed: Decimal::ZERO,
                         released_reserve: Decimal::ZERO,
                         mark: None,
                     });
@@ -320,6 +334,9 @@ impl Ledger {
                 intent_id,
                 ..
             } => {
+                if *effective_at_ms <= state.funding_finalized_through_ms {
+                    return Err(Error::LedgerClock);
+                }
                 let position = state.position.as_mut().ok_or(Error::LedgerPosition)?;
                 if position.opening
                     || position.epoch != *position_epoch
@@ -344,8 +361,11 @@ impl Ledger {
                 fee_delta = mul(notional, *fee_rate)?;
                 position.closed = closed;
                 position.allocated_entry = allocated;
-                position.released_collateral =
-                    allocate(position.collateral, closed, position.quantity)?;
+                position.released_collateral = allocate(
+                    position.collateral,
+                    sub(closed, position.collateral_base_closed)?,
+                    sub(position.quantity, position.collateral_base_closed)?,
+                )?;
                 position.released_reserve = allocate(position.reserve, closed, position.quantity)?;
                 position.last_fill_effective_ms = *effective_at_ms;
                 position.mark = None;
@@ -387,6 +407,49 @@ impl Ledger {
                     available_at_ms: *available_at_ms,
                 });
             }
+            LedgerEvent::SettleFunding {
+                position_epoch,
+                symbol,
+                settled,
+                mark,
+                fills_complete_through_ms,
+                ..
+            } => {
+                if symbol != &self.spec.symbol {
+                    return Err(Error::LedgerFunding);
+                }
+                let mut allocation = funding::settlement_allocation(
+                    &self.entries,
+                    *position_epoch,
+                    settled.settlement_ms,
+                    settled.settled_rate,
+                    mark.price,
+                )?;
+                let same_epoch_margin = state
+                    .position
+                    .as_ref()
+                    .is_some_and(|position| position.epoch == allocation.position_epoch);
+                let current_collateral = if same_epoch_margin {
+                    self.view.collateral
+                } else {
+                    Decimal::ZERO
+                };
+                funding::debit(&mut allocation, self.view.free_balance, current_collateral)?;
+                if allocation.collateral_debit > Decimal::ZERO {
+                    let position = state.position.as_mut().ok_or(Error::LedgerPosition)?;
+                    position.collateral = sub(current_collateral, allocation.collateral_debit)?;
+                    position.released_collateral = Decimal::ZERO;
+                    position.collateral_base_closed = position.closed;
+                }
+                allocation.requires_margin_reassessment =
+                    state.position.is_some() || allocation.uncovered_debit > Decimal::ZERO;
+                state.funding_net = add(state.funding_net, allocation.cash_flow)?;
+                state.funding_applied = true;
+                state.funding_finalized_through_ms = state
+                    .funding_finalized_through_ms
+                    .max(*fills_complete_through_ms);
+                funding_result = Some(allocation);
+            }
             LedgerEvent::CorrectFee {
                 expected_revision,
                 corrected_fee_rate,
@@ -413,7 +476,10 @@ impl Ledger {
                 ));
             }
         }
-        let cash_delta = sub(realized_delta, fee_delta)?;
+        let funding_delta = funding_result
+            .as_ref()
+            .map_or(Decimal::ZERO, |allocation| allocation.cash_flow);
+        let cash_delta = add(sub(realized_delta, fee_delta)?, funding_delta)?;
         state.wallet = add(state.wallet, cash_delta)?;
         state.realized = add(state.realized, realized_delta)?;
         state.fees = add(state.fees, fee_delta)?;
@@ -422,11 +488,16 @@ impl Ledger {
         if matches!(event, LedgerEvent::OpenFill { .. }) && view.free_balance < Decimal::ZERO {
             return Err(Error::LedgerFunds);
         }
-        if state.wallet != sub(add(self.spec.initial_balance, state.realized)?, state.fees)? {
+        if state.wallet
+            != add(
+                sub(add(self.spec.initial_balance, state.realized)?, state.fees)?,
+                state.funding_net,
+            )?
+        {
             return Err(Error::LedgerIntegrity);
         }
         let row = LedgerRow {
-            version: 1,
+            version: if state.funding_applied { 2 } else { 1 },
             ordinal,
             event,
             cash_delta,
@@ -434,9 +505,14 @@ impl Ledger {
             fee_delta,
             corrected_ordinal,
             view,
+            funding: funding_result,
         };
         let mut digest = Sha256::new();
-        digest.update(b"futures-lab/ledger/row/v1\0");
+        if row.version == 2 {
+            digest.update(b"futures-lab/ledger/row/v2\0");
+        } else {
+            digest.update(b"futures-lab/ledger/row/v1\0");
+        }
         digest.update(hex::decode(self.pin().journal_sha256).map_err(|_| Error::LedgerIntegrity)?);
         digest.update(serde_json::to_vec(&row).map_err(|_| Error::LedgerIntegrity)?);
         Ok(Prepared::New(Box::new(Change {
@@ -598,6 +674,39 @@ fn normalize_event(event: &mut LedgerEvent) -> Result<(Key, u64), Error> {
                 Key::Mark(*position_epoch, mark_id.clone()),
                 *available_at_ms,
             )
+        }
+        LedgerEvent::SettleFunding {
+            position_epoch,
+            symbol,
+            settled,
+            mark,
+            fills_complete_through_ms,
+            available_at_ms,
+        } => {
+            settled.settled_rate = settled.settled_rate.normalize();
+            positive(&mut mark.price, 8, false).map_err(|_| Error::LedgerFunding)?;
+            let upper = settled
+                .settlement_ms
+                .checked_add(INCLUDED_WINDOW_MS)
+                .ok_or(Error::LedgerFunding)?;
+            if *position_epoch == 0
+                || !matches!(symbol.as_str(), "BTCUSDT" | "ETHUSDT")
+                || settled.settlement_ms <= INCLUDED_WINDOW_MS
+                || settled.settled_rate <= -Decimal::ONE
+                || settled.settled_rate >= Decimal::ONE
+                || !valid_id(&settled.receipt)
+                || !valid_id(&mark.source_ref)
+                || mark.effective_at_ms != settled.settlement_ms
+                || settled.available_at_ms < settled.settlement_ms
+                || mark.available_at_ms < mark.effective_at_ms
+                || *available_at_ms < settled.available_at_ms
+                || *available_at_ms < mark.available_at_ms
+                || *fills_complete_through_ms < upper
+                || *fills_complete_through_ms > *available_at_ms
+            {
+                return Err(Error::LedgerFunding);
+            }
+            (Key::Funding(settled.settlement_ms), *available_at_ms)
         }
         LedgerEvent::CorrectFee {
             position_epoch,

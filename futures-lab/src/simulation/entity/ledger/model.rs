@@ -1,3 +1,4 @@
+use crate::simulation::entity::funding_history::SettledFunding;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -64,6 +65,58 @@ pub enum LedgerEvent {
         corrected_fee_rate: Decimal,
         available_at_ms: u64,
     },
+    SettleFunding {
+        position_epoch: u64,
+        symbol: String,
+        settled: SettledFunding,
+        mark: FundingMark,
+        fills_complete_through_ms: u64,
+        available_at_ms: u64,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FundingMark {
+    pub price: Decimal,
+    pub effective_at_ms: u64,
+    pub available_at_ms: u64,
+    pub source_ref: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FundingAlternative {
+    pub position_epoch: u64,
+    pub side: PositionSide,
+    pub quantity_at_settlement: Decimal,
+    pub min_quantity: Decimal,
+    pub max_quantity: Decimal,
+    pub boundary_fills: u64,
+    pub cash_if_min_quantity: Decimal,
+    pub cash_if_max_quantity: Decimal,
+    pub selected_quantity: Decimal,
+    pub cash_flow: Decimal,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FundingAllocation {
+    pub position_epoch: u64,
+    pub side: PositionSide,
+    pub quantity_at_settlement: Decimal,
+    pub min_quantity: Decimal,
+    pub max_quantity: Decimal,
+    pub boundary_fills: u64,
+    pub cash_if_min_quantity: Decimal,
+    pub cash_if_max_quantity: Decimal,
+    pub selected_quantity: Decimal,
+    pub cash_flow: Decimal,
+    pub free_debit: Decimal,
+    pub collateral_debit: Decimal,
+    pub uncovered_debit: Decimal,
+    pub requires_margin_reassessment: bool,
+    pub alternatives: Vec<FundingAlternative>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -91,6 +144,8 @@ pub struct LedgerView {
     pub side: Option<PositionSide>,
     pub opening: bool,
     pub mark: Option<LedgerMark>,
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub funding_net: Decimal,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -104,6 +159,8 @@ pub struct LedgerRow {
     pub fee_delta: Decimal,
     pub corrected_ordinal: Option<u64>,
     pub view: LedgerView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding: Option<FundingAllocation>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
