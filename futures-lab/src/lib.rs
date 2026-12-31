@@ -38,3 +38,8 @@ pub use simulation::entity::dataset::{
     DatasetRange, DatasetRecord, DatasetRecordKind, DatasetRef, DatasetSource, DatasetSpec,
     SegmentManifest, VerifiedDataset,
 };
+
+pub use bootstrap::replay_dataset;
+pub use simulation::entity::replay::{
+    ReplayCheckpoint, ReplayDecision, ReplayEntry, ReplayReport, ReplayRow, ReplayTie,
+};

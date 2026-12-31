@@ -9,3 +9,5 @@ pub(crate) mod history;
 pub(crate) mod funding_history;
 
 pub(crate) mod dataset;
+
+pub(crate) mod replay;

@@ -10,3 +10,5 @@ pub(crate) mod assess_history;
 pub(crate) mod read_funding_history;
 
 pub(crate) mod seal_dataset;
+
+pub(crate) mod replay_dataset;

@@ -10,3 +10,5 @@ pub(crate) mod funding_history;
 pub(crate) mod trading_terms;
 
 pub(crate) mod dataset;
+
+pub(crate) mod replay;

@@ -128,3 +128,15 @@ pub fn read_dataset(
     };
     Fetcher::new(LocalStore::new(root)).fetch(Query { reference })
 }
+
+pub fn replay_dataset(
+    dataset: &crate::VerifiedDataset,
+    checkpoint: Option<&crate::ReplayCheckpoint>,
+    clock: impl Fn() -> u64,
+) -> Result<crate::ReplayReport, Error> {
+    use crate::{
+        infrastructure::replay::{ControlledClock, DatasetSource},
+        simulation::command::replay_dataset::{Command, Handler},
+    };
+    Handler::new(ControlledClock(clock), DatasetSource(dataset)).handle(Command { checkpoint })
+}
