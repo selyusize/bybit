@@ -210,3 +210,8 @@ pub fn open_ledger(
         failed: false,
     })
 }
+
+pub fn assess_margin(request: crate::MarginRequest<'_>) -> Result<crate::MarginReport, Error> {
+    use crate::simulation::command::assess_margin::{Command, Handler};
+    Handler.handle(Command { request })
+}

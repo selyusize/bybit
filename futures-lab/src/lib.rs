@@ -49,3 +49,8 @@ pub use simulation::entity::ledger::{
     FundingAllocation, FundingAlternative, FundingMark, LedgerEntry, LedgerEvent, LedgerMark,
     LedgerOutcome, LedgerPin, LedgerRow, LedgerSpec, LedgerView, PositionSide,
 };
+
+pub use bootstrap::assess_margin;
+pub use simulation::entity::margin::{
+    LiquidationBoundary, MarginMode, MarginReport, MarginRequest, MarginStatus,
+};

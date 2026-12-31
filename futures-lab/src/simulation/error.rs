@@ -98,4 +98,12 @@ pub enum Error {
     LedgerFundingPosition,
     #[error("Некорректный сценарий первичного расчёта количества")]
     InvalidSizingScenario,
+    #[error("Неподдерживаемая версия изолированной маржи или режим")]
+    UnsupportedMarginMode,
+    #[error("Недостоверный снимок позиции, mark или параметры модели маржи")]
+    InvalidMargin,
+    #[error("Нет пригодного уровня риска для номинала или точной лестницы")]
+    MarginTierCoverage,
+    #[error("Нет известных на момент решения комиссий или уровней риска")]
+    MarginTerms,
 }
