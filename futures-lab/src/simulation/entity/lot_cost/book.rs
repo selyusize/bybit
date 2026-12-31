@@ -8,7 +8,7 @@ use crate::{
 };
 use rust_decimal::Decimal;
 
-pub(super) fn add(a: Decimal, b: Decimal) -> Result<Decimal, Error> {
+pub(crate) fn add(a: Decimal, b: Decimal) -> Result<Decimal, Error> {
     let v = a.checked_add(b).ok_or(Error::Arithmetic)?;
     if v.checked_sub(a) != Some(b) || v.checked_sub(b) != Some(a) {
         return Err(Error::Arithmetic);
@@ -16,7 +16,7 @@ pub(super) fn add(a: Decimal, b: Decimal) -> Result<Decimal, Error> {
     Ok(v)
 }
 
-pub(super) fn sub(a: Decimal, b: Decimal) -> Result<Decimal, Error> {
+pub(crate) fn sub(a: Decimal, b: Decimal) -> Result<Decimal, Error> {
     add(a, -b)
 }
 

@@ -22,3 +22,5 @@ pub(crate) mod observe_trend;
 pub(crate) mod observe_protection;
 
 pub(crate) mod assess_lot_cost;
+
+pub(crate) mod assess_f1_size;

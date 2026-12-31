@@ -1,6 +1,6 @@
 use super::{
     book::{DepthInput, add, depth, sub, valid_levels},
-    funding::{FundingInput, assess},
+    funding::{FundingInput, FundingPlan, assess},
 };
 use crate::{
     Error,
@@ -10,7 +10,7 @@ use crate::{
         ledger::PositionSide,
         market_snapshot::{InstrumentSpec, Stamp},
         protection::PriceEvidence,
-        trading_terms::{EvidenceKind, TradingTerms},
+        trading_terms::{EvidenceKind, FeeRates, TermVersion, TradingTerms},
     },
 };
 use rust_decimal::Decimal;
@@ -159,6 +159,23 @@ pub(crate) fn evaluate(
     history_range: Option<(u64, u64)>,
     history_records: &BTreeMap<u64, &SettledFunding>,
 ) -> Result<LotCostReport, Error> {
+    prepare(input, history_range, history_records)?.evaluate(input.quantity)
+}
+
+pub(crate) struct PreparedCost<'a> {
+    input: LotCostRequest<'a>,
+    fee: &'a TermVersion<FeeRates>,
+    exit_fee: &'a TermVersion<FeeRates>,
+    fee_assumed_schedule: bool,
+    plan: FundingPlan,
+    history_range: Option<(u64, u64)>,
+}
+
+pub(crate) fn prepare<'a>(
+    input: LotCostRequest<'a>,
+    history_range: Option<(u64, u64)>,
+    history_records: &BTreeMap<u64, &SettledFunding>,
+) -> Result<PreparedCost<'a>, Error> {
     let s = input.spec;
     let at = input.as_of_ms;
     if !matches!(s.symbol.as_str(), "BTCUSDT" | "ETHUSDT")
@@ -182,8 +199,6 @@ pub(crate) fn evaluate(
         || s.min_notional <= Decimal::ZERO
         || s.min_qty.checked_rem(s.qty_step) != Some(Decimal::ZERO)
         || s.max_market_qty.checked_rem(s.qty_step) != Some(Decimal::ZERO)
-        || input.quantity <= Decimal::ZERO
-        || input.quantity.checked_rem(s.qty_step) != Some(Decimal::ZERO)
         || input.reference_price < s.min_price
         || input.reference_price > s.max_price
         || input.stop_price < s.min_price
@@ -276,169 +291,188 @@ pub(crate) fn evaluate(
         history_range,
         records: history_records,
     })?;
-    let extra = match input.profile {
-        CostProfile::Baseline => Decimal::new(5, 4),
-        CostProfile::Stress => Decimal::new(15, 4),
-    };
-    let buy = input.side == PositionSide::Long;
-    let (entry_levels, exit_levels) = if buy {
-        (input.book.asks, input.book.bids)
-    } else {
-        (input.book.bids, input.book.asks)
-    };
-    let shift = sub(input.stop_price, input.mark.price)?;
-    let exit_anchor = add(exit_levels[0].price, shift)?;
-    let entry = depth(DepthInput {
-        levels: entry_levels,
-        buy,
-        quantity: input.quantity,
-        anchor: input.reference_price,
-        shift: Decimal::ZERO,
-        extra,
-        limit: Decimal::new(20, 4),
-        spec: s,
-    })?;
-    let exit = depth(DepthInput {
-        levels: exit_levels,
-        buy: !buy,
-        quantity: input.quantity,
-        anchor: exit_anchor,
-        shift,
-        extra,
-        limit: Decimal::new(50, 4),
-        spec: s,
-    })?;
-    let mut reasons = Vec::new();
-    if entry.price.is_none() {
-        reasons.push(CostReason::EntryDepth);
-    }
-    if exit.price.is_none() {
-        reasons.push(CostReason::ExitDepth);
-    }
-    if input.quantity < s.min_qty
-        || entry
-            .minimum_price
-            .map(|p| multiply(input.quantity, p.min(input.reference_price)))
-            .transpose()?
-            .is_some_and(|n| n < s.min_notional)
-    {
-        reasons.push(CostReason::BelowEntryMinimum);
-    }
-    if input.quantity < s.min_qty
-        || exit
-            .minimum_price
-            .map(|p| multiply(input.quantity, p))
-            .transpose()?
-            .is_some_and(|n| n < s.min_notional)
-    {
-        reasons.push(CostReason::BelowExitMinimum);
-    }
-    if input.quantity > s.max_market_qty {
-        reasons.push(CostReason::AboveMarketMaximum);
-    }
-    let entry_notional = entry
-        .price
-        .map(|p| multiply(input.quantity, p))
-        .transpose()?;
-    let exit_notional = exit
-        .price
-        .map(|p| multiply(input.quantity, p))
-        .transpose()?;
-    let fee_open = entry_notional
-        .map(|n| multiply(n, fee.value.taker_rate))
-        .transpose()?;
-    let fee_close = exit_notional
-        .map(|n| multiply(n, exit_fee.value.taker_rate))
-        .transpose()?;
-    let (price_loss, funding_stress_notional, funding_reserve, total_loss) =
-        match (entry_notional, exit_notional, fee_open, fee_close) {
-            (Some(en), Some(ex), Some(fo), Some(fc)) => {
-                let loss = if buy { sub(en, ex)? } else { sub(ex, en)? }.max(Decimal::ZERO);
-                let stress_notional = en.max(ex).max(multiply(
-                    input.quantity,
-                    input
-                        .mark
-                        .price
-                        .max(input.reference_price)
-                        .max(input.stop_price),
-                )?);
-                let reserve = multiply(
-                    multiply(stress_notional, plan.rate)?,
-                    Decimal::from(plan.settlements as u64),
-                )?;
-                let total = add(add(add(loss, fo)?, fc)?, reserve)?;
-                if total.is_zero() {
-                    reasons.push(CostReason::ZeroLoss);
-                }
-                (
-                    Some(loss),
-                    Some(stress_notional),
-                    Some(reserve),
-                    Some(total),
-                )
-            }
-            _ => (None, None, None, None),
-        };
-    Ok(LotCostReport {
-        model_version: "F1-001-lot-cost-v1",
-        symbol: s.symbol.clone(),
-        profile: input.profile,
-        side: input.side,
-        decision_ms: at,
-        quantity: input.quantity,
-        tick_size: s.tick_size,
-        qty_step: s.qty_step,
-        reference_price: input.reference_price,
-        stop_price: input.stop_price,
-        mark_price: input.mark.price,
-        entry_bad: entry.price,
-        exit_bad: exit.price,
-        entry_depth: entry.available,
-        exit_depth: exit.available,
-        entry_notional,
-        exit_notional,
-        entry_minimum_price: entry.minimum_price,
-        exit_minimum_price: exit.minimum_price,
-        price_loss,
-        fee_open,
-        fee_close,
-        funding_reserve,
-        total_loss,
-        reasons,
-        adverse_fraction: extra,
-        funding_basis: if historical {
-            FundingBasisKind::HistoricalP99
-        } else {
-            FundingBasisKind::SpecificationBoundScenario
-        },
-        funding_rate_abs: plan.rate,
-        funding_estimated_rate: input.estimate.estimated_rate,
-        funding_settlements: plan.settlements,
-        funding_history_count: plan.history_count,
-        funding_history_sha256: plan.history_sha256,
-        funding_history_range: history_range,
-        funding_assumed_schedule: plan.assumed_schedule,
-        funding_interval_revisions: plan.interval_revisions,
-        funding_stress_notional,
-        fee_revision: fee.revision,
-        fee_evidence: fee.evidence,
-        fee_source_ref: fee.source_ref.clone(),
-        taker_fee: fee.value.taker_rate,
-        exit_taker_fee: exit_fee.value.taker_rate,
-        exit_fee_revision: exit_fee.revision,
-        exit_fee_source_ref: exit_fee.source_ref.clone(),
+    Ok(PreparedCost {
+        input,
+        fee,
+        exit_fee,
         fee_assumed_schedule,
-        book_effective_at_ms: input.book.effective_at_ms,
-        book_available_at_ms: input.book.available_at_ms,
-        book_receipt: input.book.receipt.to_owned(),
-        mark_effective_at_ms: input.mark.effective_at_ms,
-        mark_available_at_ms: input.mark.available_at_ms,
-        mark_receipt: input.mark.receipt.to_owned(),
-        spec_effective_at_ms: input.spec_stamp.effective_at_ms,
-        spec_available_at_ms: input.spec_stamp.available_at_ms,
-        spec_receipt: input.spec_stamp.receipt.clone(),
-        spec_sha256: input.spec_stamp.raw_sha256.clone(),
-        funding_receipt: input.estimate.receipt.clone(),
-        funding_available_at_ms: input.estimate.available_at_ms,
+        plan,
+        history_range,
     })
+}
+
+impl PreparedCost<'_> {
+    pub(crate) fn evaluate(&self, quantity: Decimal) -> Result<LotCostReport, Error> {
+        let input = self.input;
+        let s = input.spec;
+        let at = input.as_of_ms;
+        if quantity <= Decimal::ZERO || quantity.checked_rem(s.qty_step) != Some(Decimal::ZERO) {
+            return Err(Error::InvalidLotCost);
+        }
+        let fee = self.fee;
+        let exit_fee = self.exit_fee;
+        let fee_assumed_schedule = self.fee_assumed_schedule;
+        let plan = &self.plan;
+        let history_range = self.history_range;
+        let historical = matches!(input.funding_basis, FundingBasis::Historical(_));
+        let extra = match input.profile {
+            CostProfile::Baseline => Decimal::new(5, 4),
+            CostProfile::Stress => Decimal::new(15, 4),
+        };
+        let buy = input.side == PositionSide::Long;
+        let (entry_levels, exit_levels) = if buy {
+            (input.book.asks, input.book.bids)
+        } else {
+            (input.book.bids, input.book.asks)
+        };
+        let shift = sub(input.stop_price, input.mark.price)?;
+        let exit_anchor = add(exit_levels[0].price, shift)?;
+        let entry = depth(DepthInput {
+            levels: entry_levels,
+            buy,
+            quantity,
+            anchor: input.reference_price,
+            shift: Decimal::ZERO,
+            extra,
+            limit: Decimal::new(20, 4),
+            spec: s,
+        })?;
+        let exit = depth(DepthInput {
+            levels: exit_levels,
+            buy: !buy,
+            quantity,
+            anchor: exit_anchor,
+            shift,
+            extra,
+            limit: Decimal::new(50, 4),
+            spec: s,
+        })?;
+        let mut reasons = Vec::new();
+        if entry.price.is_none() {
+            reasons.push(CostReason::EntryDepth);
+        }
+        if exit.price.is_none() {
+            reasons.push(CostReason::ExitDepth);
+        }
+        if quantity < s.min_qty
+            || entry
+                .minimum_price
+                .map(|p| multiply(quantity, p.min(input.reference_price)))
+                .transpose()?
+                .is_some_and(|n| n < s.min_notional)
+        {
+            reasons.push(CostReason::BelowEntryMinimum);
+        }
+        if quantity < s.min_qty
+            || exit
+                .minimum_price
+                .map(|p| multiply(quantity, p))
+                .transpose()?
+                .is_some_and(|n| n < s.min_notional)
+        {
+            reasons.push(CostReason::BelowExitMinimum);
+        }
+        if quantity > s.max_market_qty {
+            reasons.push(CostReason::AboveMarketMaximum);
+        }
+        let entry_notional = entry.price.map(|p| multiply(quantity, p)).transpose()?;
+        let exit_notional = exit.price.map(|p| multiply(quantity, p)).transpose()?;
+        let fee_open = entry_notional
+            .map(|n| multiply(n, fee.value.taker_rate))
+            .transpose()?;
+        let fee_close = exit_notional
+            .map(|n| multiply(n, exit_fee.value.taker_rate))
+            .transpose()?;
+        let (price_loss, funding_stress_notional, funding_reserve, total_loss) =
+            match (entry_notional, exit_notional, fee_open, fee_close) {
+                (Some(en), Some(ex), Some(fo), Some(fc)) => {
+                    let loss = if buy { sub(en, ex)? } else { sub(ex, en)? }.max(Decimal::ZERO);
+                    let stress_notional = en.max(ex).max(multiply(
+                        quantity,
+                        input
+                            .mark
+                            .price
+                            .max(input.reference_price)
+                            .max(input.stop_price),
+                    )?);
+                    let reserve = multiply(
+                        multiply(stress_notional, plan.rate)?,
+                        Decimal::from(plan.settlements as u64),
+                    )?;
+                    let total = add(add(add(loss, fo)?, fc)?, reserve)?;
+                    if total.is_zero() {
+                        reasons.push(CostReason::ZeroLoss);
+                    }
+                    (
+                        Some(loss),
+                        Some(stress_notional),
+                        Some(reserve),
+                        Some(total),
+                    )
+                }
+                _ => (None, None, None, None),
+            };
+        Ok(LotCostReport {
+            model_version: "F1-001-lot-cost-v1",
+            symbol: s.symbol.clone(),
+            profile: input.profile,
+            side: input.side,
+            decision_ms: at,
+            quantity,
+            tick_size: s.tick_size,
+            qty_step: s.qty_step,
+            reference_price: input.reference_price,
+            stop_price: input.stop_price,
+            mark_price: input.mark.price,
+            entry_bad: entry.price,
+            exit_bad: exit.price,
+            entry_depth: entry.available,
+            exit_depth: exit.available,
+            entry_notional,
+            exit_notional,
+            entry_minimum_price: entry.minimum_price,
+            exit_minimum_price: exit.minimum_price,
+            price_loss,
+            fee_open,
+            fee_close,
+            funding_reserve,
+            total_loss,
+            reasons,
+            adverse_fraction: extra,
+            funding_basis: if historical {
+                FundingBasisKind::HistoricalP99
+            } else {
+                FundingBasisKind::SpecificationBoundScenario
+            },
+            funding_rate_abs: plan.rate,
+            funding_estimated_rate: input.estimate.estimated_rate,
+            funding_settlements: plan.settlements,
+            funding_history_count: plan.history_count,
+            funding_history_sha256: plan.history_sha256.clone(),
+            funding_history_range: history_range,
+            funding_assumed_schedule: plan.assumed_schedule,
+            funding_interval_revisions: plan.interval_revisions.clone(),
+            funding_stress_notional,
+            fee_revision: fee.revision,
+            fee_evidence: fee.evidence,
+            fee_source_ref: fee.source_ref.clone(),
+            taker_fee: fee.value.taker_rate,
+            exit_taker_fee: exit_fee.value.taker_rate,
+            exit_fee_revision: exit_fee.revision,
+            exit_fee_source_ref: exit_fee.source_ref.clone(),
+            fee_assumed_schedule,
+            book_effective_at_ms: input.book.effective_at_ms,
+            book_available_at_ms: input.book.available_at_ms,
+            book_receipt: input.book.receipt.to_owned(),
+            mark_effective_at_ms: input.mark.effective_at_ms,
+            mark_available_at_ms: input.mark.available_at_ms,
+            mark_receipt: input.mark.receipt.to_owned(),
+            spec_effective_at_ms: input.spec_stamp.effective_at_ms,
+            spec_available_at_ms: input.spec_stamp.available_at_ms,
+            spec_receipt: input.spec_stamp.receipt.clone(),
+            spec_sha256: input.spec_stamp.raw_sha256.clone(),
+            funding_receipt: input.estimate.receipt.clone(),
+            funding_available_at_ms: input.estimate.available_at_ms,
+        })
+    }
 }

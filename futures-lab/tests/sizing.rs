@@ -549,6 +549,394 @@ mod lot_cost_cases {
         assert_eq!(margins, vec![d("100.05"), d("10.005"), d("2.001")]);
     }
     #[test]
+    fn f1_grid_exact_budget_and_independent_enumeration() {
+        use futures_lab::{F1SizingRequest, GridReason, assess_f1_size};
+        let spec = spec();
+        let stamp = stamp();
+        let terms = grid_terms("100000");
+        let estimate = estimate();
+        let bids = [level("99.97", "2")];
+        let asks = [level("100", "2")];
+        let lot = request(&spec, &stamp, &terms, &estimate, &bids, &asks);
+        let input = F1SizingRequest {
+            lot,
+            volatility: d("2"),
+            conservative_equity: d("3000"),
+            day_start_equity: d("2527.5378"),
+            free_balance: d("3000"),
+        };
+        let report = assess_f1_size(input).unwrap();
+        assert_eq!(report.loss_budget, d("6.3188445"));
+        let selected = report.selected.as_ref().unwrap();
+        assert_eq!(selected.cost.quantity, d("1"));
+        assert_eq!(selected.cost.total_loss, Some(report.loss_budget));
+        assert_eq!(selected.initial_margin, Some(d("100.05")));
+        assert!(selected.reasons.is_empty());
+        assert_eq!(
+            report.next_rejected.as_ref().unwrap().cost.quantity,
+            d("1.1")
+        );
+        assert!(
+            report
+                .next_rejected
+                .as_ref()
+                .unwrap()
+                .reasons
+                .contains(&GridReason::LossBudget)
+        );
+        let independent = (1..=20)
+            .map(|i| d("0.1") * Decimal::from(i))
+            .filter(|q| {
+                let mut r = lot;
+                r.quantity = *q;
+                let c = assess_lot_cost(r).unwrap();
+                c.reasons.is_empty()
+                    && c.total_loss.unwrap() <= report.loss_budget
+                    && c.entry_notional.unwrap() <= input.conservative_equity
+                    && input.free_balance
+                        - c.entry_notional.unwrap()
+                        - c.fee_open.unwrap()
+                        - c.fee_close.unwrap()
+                        - c.funding_reserve.unwrap()
+                        >= input.conservative_equity * d("0.2")
+            })
+            .max();
+        assert_eq!(independent, Some(selected.cost.quantity));
+        let zero = assess_f1_size(F1SizingRequest {
+            day_start_equity: Decimal::ZERO,
+            ..input
+        })
+        .unwrap();
+        assert!(zero.selected.is_none());
+        assert!(zero.minimum_probe.reasons.contains(&GridReason::LossBudget));
+    }
+
+    fn grid_terms(limit: &str) -> TradingTerms {
+        use futures_lab::{RiskSchedule, RiskTier};
+        let mut terms = terms();
+        terms
+            .append_tier(TermVersion {
+                revision: 1,
+                effective_from_ms: AT - 1000,
+                effective_until_ms: AT + 1000,
+                available_at_ms: AT - 1000,
+                source_ref: "synthetic-tier".into(),
+                evidence: EvidenceKind::Scenario,
+                value: RiskSchedule {
+                    tiers: vec![RiskTier {
+                        id: 1,
+                        symbol: "ETHUSDT".into(),
+                        limit_notional: d(limit),
+                        maintenance_margin_percent: d("0.5"),
+                        initial_margin_percent: d("2"),
+                        lowest: true,
+                        max_leverage: d("50"),
+                        maintenance_margin_deduction: Decimal::ZERO,
+                    }],
+                },
+            })
+            .unwrap();
+        terms
+    }
+
+    #[test]
+    fn f1_grid_free_reserve_is_exact_and_minima_are_separate() {
+        use futures_lab::{F1SizingRequest, GridReason, assess_f1_size};
+        let mut spec = spec();
+        spec.min_notional = d("10");
+        let stamp = stamp();
+        let terms = grid_terms("100000");
+        let estimate = estimate();
+        let bids = [level("99.97", "2")];
+        let asks = [level("100", "2")];
+        let input = F1SizingRequest {
+            lot: request(&spec, &stamp, &terms, &estimate, &bids, &asks),
+            volatility: d("2"),
+            conservative_equity: d("3000"),
+            day_start_equity: d("3000"),
+            free_balance: d("702.2588445"),
+        };
+        let report = assess_f1_size(input).unwrap();
+        let selected = report.selected.unwrap();
+        assert_eq!(selected.cost.quantity, d("1"));
+        assert_eq!(selected.free_after_reservations, Some(d("600")));
+        assert_eq!(selected.close_reserve, Some(d("0.052767")));
+        assert_eq!(selected.entry_minimum_quantity, Some(d("0.1")));
+        assert_eq!(selected.exit_minimum_quantity, Some(d("0.2")));
+        assert!(report.minimum_probe.reasons.contains(&GridReason::LotCost));
+        assert!(
+            report
+                .next_rejected
+                .unwrap()
+                .reasons
+                .contains(&GridReason::FreeReserve)
+        );
+        let less = assess_f1_size(F1SizingRequest {
+            free_balance: d("702.2588444"),
+            ..input
+        })
+        .unwrap();
+        assert_eq!(less.selected.unwrap().cost.quantity, d("0.9"));
+        let empty = assess_f1_size(F1SizingRequest {
+            free_balance: d("600"),
+            ..input
+        })
+        .unwrap();
+        assert!(empty.selected.is_none());
+        assert_eq!(empty.upper_quantity, Decimal::ZERO);
+    }
+
+    #[test]
+    fn f1_grid_short_requires_known_tier_and_strict_liquidation_buffer() {
+        use futures_lab::{F1SizingRequest, GridReason, LiquidationBoundary, assess_f1_size};
+        let spec = spec();
+        let stamp = stamp();
+        let terms = grid_terms("100");
+        let estimate = estimate();
+        let bids = [level("100", "2")];
+        let asks = [level("100.03", "2")];
+        let mut lot = request(&spec, &stamp, &terms, &estimate, &bids, &asks);
+        lot.side = PositionSide::Short;
+        lot.stop_price = d("104");
+        lot.mark.price = d("100.02");
+        let input = F1SizingRequest {
+            lot,
+            volatility: d("2"),
+            conservative_equity: d("100000"),
+            day_start_equity: d("100000"),
+            free_balance: d("100000"),
+        };
+        let report = assess_f1_size(input).unwrap();
+        let selected = report.selected.unwrap();
+        assert_eq!(selected.cost.quantity, d("0.5"));
+        assert_eq!(
+            selected.current_margin.as_ref().unwrap().boundary,
+            LiquidationBoundary::Positive {
+                price: d("198.90"),
+                tier_id: 1
+            }
+        );
+        assert_eq!(selected.close_reserve, Some(d("0.0549725")));
+        let rejected = report.next_rejected.unwrap();
+        assert_eq!(rejected.cost.quantity, d("0.6"));
+        assert!(rejected.reasons.contains(&GridReason::LiquidationBuffer));
+
+        let terms = grid_terms("100000");
+        lot.terms = &terms;
+        lot.stop_price = d("149.45");
+        let equal = F1SizingRequest {
+            lot,
+            volatility: d("24.725"),
+            ..input
+        };
+        let report = assess_f1_size(equal).unwrap();
+        assert_eq!(report.required_liquidation_buffer, d("49.45"));
+        assert_eq!(report.minimum_probe.liquidation_distance, Some(d("49.45")));
+        assert!(report.selected.is_none());
+        assert!(
+            report
+                .minimum_probe
+                .reasons
+                .contains(&GridReason::LiquidationBuffer)
+        );
+        lot.stop_price = d("149.44");
+        let better = assess_f1_size(F1SizingRequest {
+            lot,
+            volatility: d("24.72"),
+            ..input
+        })
+        .unwrap();
+        assert_eq!(better.selected.unwrap().cost.quantity, d("2"));
+        lot.stop_price = d("104");
+        lot.mark.price = d("1");
+        let stressed = assess_f1_size(F1SizingRequest { lot, ..input }).unwrap();
+        assert!(stressed.selected.is_none());
+        assert!(stressed.minimum_probe.adverse_mark_scenario.unwrap() > d("198.90"));
+        assert!(
+            stressed
+                .minimum_probe
+                .reasons
+                .contains(&GridReason::StressMark)
+        );
+    }
+
+    #[test]
+    fn f1_grid_refuses_unavailable_tier_wrong_stop_and_unsupported_leverage() {
+        use futures_lab::{
+            Error, F1SizingRequest, GridReason, LiquidationBoundary, assess_f1_size,
+        };
+        let spec = spec();
+        let stamp = stamp();
+        let terms = grid_terms("100000");
+        let estimate = estimate();
+        let bids = [level("99.97", "2")];
+        let asks = [level("100", "2")];
+        let lot = request(&spec, &stamp, &terms, &estimate, &bids, &asks);
+        let input = F1SizingRequest {
+            lot,
+            volatility: d("2"),
+            conservative_equity: d("3000"),
+            day_start_equity: d("3000"),
+            free_balance: d("3000"),
+        };
+        let long = assess_f1_size(input).unwrap().selected.unwrap();
+        assert_eq!(
+            long.current_margin.unwrap().boundary,
+            LiquidationBoundary::NoPositiveLong
+        );
+        assert!(matches!(
+            assess_f1_size(F1SizingRequest {
+                volatility: d("1.99"),
+                ..input
+            }),
+            Err(Error::InvalidF1Size)
+        ));
+        let no_tier = self::terms();
+        let mut missing = input;
+        missing.lot.terms = &no_tier;
+        assert!(matches!(assess_f1_size(missing), Err(Error::MarginTerms)));
+        let mut stale = input;
+        stale.lot.mark.effective_at_ms -= 501;
+        assert!(matches!(assess_f1_size(stale), Err(Error::InvalidLotCost)));
+        let mut unsupported = self::spec();
+        unsupported.min_leverage = d("2");
+        let mut changed = input;
+        changed.lot.spec = &unsupported;
+        let result = assess_f1_size(changed).unwrap();
+        assert!(result.selected.is_none());
+        assert!(
+            result
+                .minimum_probe
+                .reasons
+                .contains(&GridReason::LeverageUnsupported)
+        );
+        let mut changed = input;
+        changed.lot.quantity = d("99");
+        assert_eq!(
+            assess_f1_size(changed)
+                .unwrap()
+                .selected
+                .unwrap()
+                .cost
+                .quantity,
+            long.cost.quantity
+        );
+        let mut invalid_tick = self::spec();
+        invalid_tick.tick_size = d("0.05");
+        let mut off_tick = input;
+        off_tick.lot.spec = &invalid_tick;
+        assert!(matches!(
+            assess_f1_size(off_tick),
+            Err(Error::InvalidLotCost)
+        ));
+    }
+
+    #[test]
+    fn f1_grid_checks_both_tiers_and_explicit_skip_status() {
+        use futures_lab::{
+            F1SizingRequest, GridDisposition, GridReason, RiskSchedule, RiskTier, assess_f1_size,
+        };
+        let spec = spec();
+        let stamp = stamp();
+        let mut terms = terms();
+        terms
+            .append_tier(TermVersion {
+                revision: 1,
+                effective_from_ms: AT - 1000,
+                effective_until_ms: AT + 1000,
+                available_at_ms: AT,
+                source_ref: "synthetic-tier-steps".into(),
+                evidence: EvidenceKind::Scenario,
+                value: RiskSchedule {
+                    tiers: vec![
+                        RiskTier {
+                            id: 1,
+                            symbol: "ETHUSDT".into(),
+                            limit_notional: d("100"),
+                            maintenance_margin_percent: d("0.5"),
+                            initial_margin_percent: d("2"),
+                            lowest: true,
+                            max_leverage: d("50"),
+                            maintenance_margin_deduction: Decimal::ZERO,
+                        },
+                        RiskTier {
+                            id: 2,
+                            symbol: "ETHUSDT".into(),
+                            limit_notional: d("200"),
+                            maintenance_margin_percent: d("1"),
+                            initial_margin_percent: d("4"),
+                            lowest: false,
+                            max_leverage: d("25"),
+                            maintenance_margin_deduction: d("0.5"),
+                        },
+                    ],
+                },
+            })
+            .unwrap();
+        let estimate = estimate();
+        let bids = [level("100", "3")];
+        let asks = [level("100.03", "3")];
+        let mut lot = request(&spec, &stamp, &terms, &estimate, &bids, &asks);
+        lot.side = PositionSide::Short;
+        lot.stop_price = d("104");
+        lot.mark.price = d("100.02");
+        let input = F1SizingRequest {
+            lot,
+            volatility: d("2"),
+            conservative_equity: d("100000"),
+            day_start_equity: d("100000"),
+            free_balance: d("100000"),
+        };
+        let report = assess_f1_size(input).unwrap();
+        assert_eq!(report.disposition, GridDisposition::ScenarioCandidate);
+        let selected = report.selected.unwrap();
+        assert_eq!(selected.cost.quantity, d("1"));
+        assert_eq!(selected.current_margin.as_ref().unwrap().entry_tier_id, 1);
+        assert_eq!(selected.current_margin.as_ref().unwrap().mark_tier_id, 2);
+        assert_eq!(selected.stressed_margin.as_ref().unwrap().mark_tier_id, 2);
+        assert_eq!(selected.liquidation_distance, Some(d("94.41")));
+        assert!(
+            report
+                .next_rejected
+                .unwrap()
+                .reasons
+                .contains(&GridReason::LiquidationBuffer)
+        );
+        let skip = assess_f1_size(F1SizingRequest {
+            conservative_equity: Decimal::ZERO,
+            ..input
+        })
+        .unwrap();
+        assert_eq!(skip.disposition, GridDisposition::SkipSize);
+        assert!(skip.selected.is_none());
+    }
+
+    #[test]
+    fn f1_grid_honors_exact_market_cap_and_contract_minimum() {
+        use futures_lab::{CostReason, F1SizingRequest, assess_f1_size};
+        let mut spec = spec();
+        spec.max_market_qty = d("0.7");
+        let stamp = stamp();
+        let terms = grid_terms("100000");
+        let estimate = estimate();
+        let bids = [level("99.97", "2")];
+        let asks = [level("100", "2")];
+        let input = F1SizingRequest {
+            lot: request(&spec, &stamp, &terms, &estimate, &bids, &asks),
+            volatility: d("2"),
+            conservative_equity: d("3000"),
+            day_start_equity: d("3000"),
+            free_balance: d("3000"),
+        };
+        let report = assess_f1_size(input).unwrap();
+        assert_eq!(report.upper_quantity, d("0.7"));
+        assert_eq!(report.selected.unwrap().cost.quantity, d("0.7"));
+        let next = report.next_rejected.unwrap();
+        assert_eq!(next.cost.quantity, d("0.8"));
+        assert!(next.cost.reasons.contains(&CostReason::AboveMarketMaximum));
+    }
+
+    #[test]
     fn depth_consumed_once_and_rounded_adversely() {
         use futures_lab::CostReason;
         let s = spec();

@@ -118,4 +118,8 @@ pub enum Error {
     LotCostTerms,
     #[error("Нет полного доступного тридцатидневного ряда ставок funding")]
     LotCostHistory,
+    #[error("Некорректные входы сетки размера F1")]
+    InvalidF1Size,
+    #[error("Сетка F1 превышает лимит проверок; размер не выбран")]
+    F1GridLimit,
 }

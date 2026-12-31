@@ -276,3 +276,8 @@ pub fn assess_lot_cost(input: crate::LotCostRequest<'_>) -> Result<crate::LotCos
     use crate::simulation::command::assess_lot_cost::{Command, Handler};
     Handler.handle(Command { input })
 }
+
+pub fn assess_f1_size(input: crate::F1SizingRequest<'_>) -> Result<crate::F1SizingReport, Error> {
+    use crate::simulation::command::assess_f1_size::{Command, Handler};
+    Handler.handle(Command { input })
+}

@@ -191,7 +191,7 @@ fn stop_crossed(side: PositionSide, mark: Decimal, stop: Decimal) -> bool {
     }
 }
 
-fn stop_level(
+pub(crate) fn stop_level(
     reference: Decimal,
     a: Decimal,
     tick: Decimal,
