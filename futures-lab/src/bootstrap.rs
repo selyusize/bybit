@@ -140,3 +140,73 @@ pub fn replay_dataset(
     };
     Handler::new(ControlledClock(clock), DatasetSource(dataset)).handle(Command { checkpoint })
 }
+
+pub struct LedgerSession {
+    ledger: crate::simulation::entity::ledger::Ledger,
+    journal: crate::infrastructure::ledger::LocalJournal,
+    failed: bool,
+}
+
+impl LedgerSession {
+    pub fn spec(&self) -> &crate::LedgerSpec {
+        self.ledger.spec()
+    }
+
+    pub fn view(&self) -> &crate::LedgerView {
+        self.ledger.view()
+    }
+
+    pub fn entries(&self) -> &[crate::LedgerEntry] {
+        self.ledger.entries()
+    }
+
+    pub fn pin(&self) -> crate::LedgerPin {
+        self.ledger.pin()
+    }
+
+    pub fn requires_recovery(&self) -> bool {
+        self.failed
+    }
+
+    pub fn apply(&mut self, event: crate::LedgerEvent) -> Result<crate::LedgerOutcome, Error> {
+        use crate::simulation::command::record_ledger::{Command, Handler};
+        if self.failed {
+            return Err(Error::LedgerStorage);
+        }
+        let result = Handler.handle(Command {
+            ledger: &mut self.ledger,
+            journal: &mut self.journal,
+            event,
+        });
+        if matches!(result, Err(Error::LedgerStorage)) {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+pub fn create_ledger(
+    path: &std::path::Path,
+    spec: crate::LedgerSpec,
+) -> Result<LedgerSession, Error> {
+    let ledger = crate::simulation::entity::ledger::Ledger::new(spec)?;
+    let journal = crate::infrastructure::ledger::LocalJournal::create(path, &ledger)?;
+    Ok(LedgerSession {
+        ledger,
+        journal,
+        failed: false,
+    })
+}
+
+pub fn open_ledger(
+    path: &std::path::Path,
+    expected_prefix: Option<&crate::LedgerPin>,
+) -> Result<LedgerSession, Error> {
+    let (journal, ledger) =
+        crate::infrastructure::ledger::LocalJournal::open(path, expected_prefix)?;
+    Ok(LedgerSession {
+        ledger,
+        journal,
+        failed: false,
+    })
+}
