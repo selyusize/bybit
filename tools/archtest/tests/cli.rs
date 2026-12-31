@@ -9,6 +9,7 @@ impl Repo {
         repo.put("archtest.toml", CONFIG);
         repo.put("hunters/whales/.gitkeep", "");
         repo.put("stopper/.gitkeep", "");
+        repo.put("futures-lab/.gitkeep", "");
         repo
     }
 
@@ -521,6 +522,13 @@ fn manifest_list_is_machine_readable_and_excludes_placeholders() {
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
         "stopper/Cargo.toml\nshared/telemetry/Cargo.toml\n"
+    );
+    r.package("futures-lab", "");
+    let included = list();
+    assert!(included.status.success());
+    assert_eq!(
+        String::from_utf8(included.stdout).unwrap(),
+        "futures-lab/Cargo.toml\nstopper/Cargo.toml\nshared/telemetry/Cargo.toml\n"
     );
     r.put("hunters/whales/src/main.rs", "fn main() {}");
     let broken = list();

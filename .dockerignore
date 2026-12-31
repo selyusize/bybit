@@ -8,3 +8,9 @@
 !hunters/whales/config/observation.toml
 !hunters/whales/src/
 !hunters/whales/src/**
+!futures-lab/
+!futures-lab/Cargo.toml
+!futures-lab/Cargo.lock
+!futures-lab/Dockerfile
+!futures-lab/src/
+!futures-lab/src/**

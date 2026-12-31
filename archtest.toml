@@ -1,5 +1,5 @@
 [project]
-services = ["hunters/*", "stopper"]
+services = ["hunters/*", "stopper", "futures-lab"]
 shared = "shared"
 
 [rules]
