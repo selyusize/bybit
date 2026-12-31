@@ -238,3 +238,36 @@ pub fn create_trend(
         state: crate::simulation::entity::trend::TrendState::new(symbol, availability)?,
     })
 }
+
+pub struct ProtectionSession {
+    state: crate::simulation::entity::protection::ProtectionState,
+}
+
+impl ProtectionSession {
+    pub fn apply(
+        &mut self,
+        event: crate::ProtectionEvent<'_>,
+    ) -> Result<crate::ProtectionReport, Error> {
+        use crate::simulation::command::observe_protection::{Command, Handler};
+        Handler.handle(Command {
+            state: &mut self.state,
+            event,
+        })
+    }
+}
+
+pub fn create_protection(
+    symbol: &str,
+    availability: crate::DatasetAvailability,
+    tick: rust_decimal::Decimal,
+    max_price_age_ms: u64,
+) -> Result<ProtectionSession, Error> {
+    Ok(ProtectionSession {
+        state: crate::simulation::entity::protection::ProtectionState::new(
+            symbol,
+            availability,
+            tick,
+            max_price_age_ms,
+        )?,
+    })
+}

@@ -12,6 +12,7 @@ use std::{cmp::Ordering, collections::VecDeque};
 
 const HOUR_MS: u64 = 3_600_000;
 const CHANNEL: usize = 20;
+const EXIT_CHANNEL: usize = 10;
 const DIRECTION_HOURS: usize = 24;
 const VOLATILITY_HOURS: usize = 720;
 const RETAIN: usize = VOLATILITY_HOURS + CHANNEL + 1;
@@ -101,6 +102,9 @@ pub struct TrendReport {
     pub average_true_range: Option<Decimal>,
     pub channel_high: Option<Decimal>,
     pub channel_low: Option<Decimal>,
+    pub close_price: Decimal,
+    pub exit_channel_high: Option<Decimal>,
+    pub exit_channel_low: Option<Decimal>,
     pub breakout: Option<PositionSide>,
     pub candidate: Option<PositionSide>,
     pub regime: TrendRegime,
@@ -234,6 +238,9 @@ impl TrendState {
             average_true_range: None,
             channel_high: None,
             channel_low: None,
+            close_price: c.values.close,
+            exit_channel_high: None,
+            exit_channel_low: None,
             breakout: None,
             candidate: None,
             regime: TrendRegime::Unknown,
@@ -279,6 +286,22 @@ impl TrendState {
             report.missing_hours = missing;
             report.disposition = TrendDisposition::Gap;
         } else if let Some(last) = self.bars.back() {
+            if consecutive > EXIT_CHANNEL as u64 {
+                report.exit_channel_high = self
+                    .bars
+                    .iter()
+                    .rev()
+                    .take(EXIT_CHANNEL)
+                    .map(|p| p.values.high)
+                    .max();
+                report.exit_channel_low = self
+                    .bars
+                    .iter()
+                    .rev()
+                    .take(EXIT_CHANNEL)
+                    .map(|p| p.values.low)
+                    .min();
+            }
             let current_tr = tr(&c.values, last.values.close)?;
             report.true_range = Some(current_tr);
             if consecutive > CHANNEL as u64 {

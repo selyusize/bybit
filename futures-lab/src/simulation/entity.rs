@@ -18,3 +18,7 @@ pub(crate) mod ledger;
 pub(crate) mod margin;
 
 pub(crate) mod trend;
+
+pub(crate) mod protection;
+
+pub(crate) mod decimal_grid;

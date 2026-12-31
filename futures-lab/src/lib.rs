@@ -60,3 +60,9 @@ pub use simulation::entity::trend::{
     TrendDirection, TrendDisposition, TrendExposure, TrendInput, TrendRegime, TrendReport,
     TrendVolatility,
 };
+
+pub use bootstrap::{ProtectionSession, create_protection};
+pub use simulation::entity::protection::{
+    ExitReason, PriceEvidence, ProtectionAction, ProtectionEvent, ProtectionObservation,
+    ProtectionPhase, ProtectionReport, ProtectionSkip, Reconciliation, ReconciliationKind,
+};

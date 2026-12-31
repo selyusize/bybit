@@ -1,7 +1,7 @@
 use super::{Case, Command, InstrumentResult, Reason, SizingReport, Status};
 use crate::{
     Error,
-    simulation::service::sizing_decimal::{multiply, units},
+    simulation::entity::decimal_grid::{multiply, units},
 };
 use rust_decimal::Decimal;
 use std::collections::BTreeSet;

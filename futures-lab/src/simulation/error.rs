@@ -110,4 +110,6 @@ pub enum Error {
     InvalidTrendCandle,
     #[error("Нарушена последовательность времени доступности или решения F1")]
     TrendClock,
+    #[error("Недостоверный вход или переход виртуальной защиты F1")]
+    InvalidProtection,
 }
