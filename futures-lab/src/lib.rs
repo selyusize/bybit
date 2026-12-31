@@ -31,3 +31,10 @@ pub use simulation::entity::funding_history::{
 pub use simulation::entity::trading_terms::{
     EvidenceKind, FeeRates, FundingInterval, RiskSchedule, TermVersion, TradingTerms,
 };
+
+pub use bootstrap::{read_dataset, seal_dataset, verify_dataset};
+pub use simulation::entity::dataset::{
+    DatasetAvailability, DatasetClass, DatasetCoverage, DatasetManifest, DatasetPartition,
+    DatasetRange, DatasetRecord, DatasetRecordKind, DatasetRef, DatasetSource, DatasetSpec,
+    SegmentManifest, VerifiedDataset,
+};

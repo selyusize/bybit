@@ -91,3 +91,40 @@ pub fn assess_history(
 ) -> Result<crate::HistoryAssessment, Error> {
     crate::simulation::command::assess_history::Handler.handle(request)
 }
+
+pub fn seal_dataset<I>(
+    root: &std::path::Path,
+    spec: crate::DatasetSpec,
+    records: I,
+) -> Result<crate::DatasetRef, Error>
+where
+    I: IntoIterator<Item = Result<crate::DatasetRecord, Error>>,
+{
+    use crate::{
+        infrastructure::dataset::LocalStore,
+        simulation::command::seal_dataset::{Command, Handler},
+    };
+    Handler::new(LocalStore::new(root)).handle(Command { spec, records })
+}
+
+pub fn verify_dataset(
+    root: &std::path::Path,
+    reference: &crate::DatasetRef,
+) -> Result<crate::DatasetManifest, Error> {
+    use crate::{
+        infrastructure::dataset::LocalStore,
+        simulation::query::verify_dataset::{Fetcher, Query},
+    };
+    Fetcher::new(LocalStore::new(root)).fetch(Query { reference })
+}
+
+pub fn read_dataset(
+    root: &std::path::Path,
+    reference: &crate::DatasetRef,
+) -> Result<crate::VerifiedDataset, Error> {
+    use crate::{
+        infrastructure::dataset::LocalStore,
+        simulation::query::read_dataset::{Fetcher, Query},
+    };
+    Fetcher::new(LocalStore::new(root)).fetch(Query { reference })
+}

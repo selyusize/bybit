@@ -58,6 +58,16 @@ pub enum Error {
     InvalidTerms,
     #[error("Некорректный диапазон отчёта пригодности или входные данные")]
     InvalidAssessment,
+    #[error("Недопустимый набор данных или запись")]
+    InvalidDataset,
+    #[error("Нарушена целостность закрытого набора")]
+    DatasetIntegrity,
+    #[error("Хранилище набора недоступно")]
+    DatasetStorage,
+    #[error("Превышен допустимый размер набора или сегмента")]
+    DatasetLimit,
+    #[error("Чтение запечатанного контроля до отдельного этапа запрещено")]
+    DatasetSealed,
     #[error("Некорректный сценарий первичного расчёта количества")]
     InvalidSizingScenario,
 }

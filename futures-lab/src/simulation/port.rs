@@ -7,3 +7,5 @@ pub(crate) mod sizing_scenario_source;
 pub(crate) mod history;
 
 pub(crate) mod funding_history;
+
+pub(crate) mod dataset;
