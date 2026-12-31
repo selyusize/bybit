@@ -77,3 +77,9 @@ pub use bootstrap::assess_f1_size;
 pub use simulation::entity::f1_size::{
     F1SizingReport, F1SizingRequest, GridCandidate, GridDisposition, GridReason,
 };
+
+pub use bootstrap::{LimitSession, create_limits, open_limits};
+pub use simulation::entity::limits::{
+    LimitEntry, LimitHalt, LimitObservation, LimitOutcome, LimitPin, LimitRow, LimitSpec,
+    LimitState, LimitTechnical, LimitValuation, PeriodLimit,
+};

@@ -281,3 +281,97 @@ pub fn assess_f1_size(input: crate::F1SizingRequest<'_>) -> Result<crate::F1Sizi
     use crate::simulation::command::assess_f1_size::{Command, Handler};
     Handler.handle(Command { input })
 }
+
+pub struct LimitSession {
+    book: crate::simulation::entity::limits::LimitBook,
+    journal: crate::infrastructure::limits::LocalLimitsJournal,
+    failed: bool,
+    requires_sync: bool,
+}
+
+impl LimitSession {
+    pub fn spec(&self) -> &crate::LimitSpec {
+        self.book.spec()
+    }
+
+    pub fn state(&self) -> &crate::LimitState {
+        self.book.state()
+    }
+
+    pub fn entries(&self) -> &[crate::LimitEntry] {
+        self.book.entries()
+    }
+
+    pub fn pin(&self) -> crate::LimitPin {
+        self.book.pin()
+    }
+
+    pub fn financial_ready(&self) -> bool {
+        use crate::simulation::port::limits::Journal;
+        !self.failed
+            && !self.requires_sync
+            && self.state().financial_ready()
+            && self.journal.ensure_ready().is_ok()
+    }
+
+    pub fn requires_recovery(&self) -> bool {
+        self.failed
+    }
+
+    pub fn apply(
+        &mut self,
+        observation: crate::LimitObservation,
+    ) -> Result<crate::LimitOutcome, Error> {
+        use crate::simulation::command::record_limits::{Command, Handler};
+        if self.failed {
+            return Err(Error::LimitsStorage);
+        }
+        let reconciled = observation.reconciled;
+        let result = Handler.handle(Command {
+            book: &mut self.book,
+            journal: &mut self.journal,
+            observation,
+        });
+        match &result {
+            Ok(crate::LimitOutcome::Applied { .. })
+                if reconciled && self.state().technical.is_none() =>
+            {
+                self.requires_sync = false;
+            }
+            Err(Error::LimitsStorage | Error::LimitsCapacity) => {
+                self.failed = true;
+                self.requires_sync = true;
+            }
+            Err(_) | Ok(crate::LimitOutcome::Conflict { .. }) => self.requires_sync = true,
+            _ => {}
+        }
+        result
+    }
+}
+
+pub fn create_limits(
+    path: &std::path::Path,
+    spec: crate::LimitSpec,
+) -> Result<LimitSession, Error> {
+    let book = crate::simulation::entity::limits::LimitBook::new(spec)?;
+    let journal = crate::infrastructure::limits::LocalLimitsJournal::create(path, &book)?;
+    Ok(LimitSession {
+        book,
+        journal,
+        failed: false,
+        requires_sync: true,
+    })
+}
+
+pub fn open_limits(
+    path: &std::path::Path,
+    expected: &crate::LimitPin,
+) -> Result<LimitSession, Error> {
+    let (journal, book) = crate::infrastructure::limits::LocalLimitsJournal::open(path, expected)?;
+    Ok(LimitSession {
+        book,
+        journal,
+        failed: false,
+        requires_sync: true,
+    })
+}

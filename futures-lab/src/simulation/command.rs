@@ -24,3 +24,5 @@ pub(crate) mod observe_protection;
 pub(crate) mod assess_lot_cost;
 
 pub(crate) mod assess_f1_size;
+
+pub(crate) mod record_limits;
