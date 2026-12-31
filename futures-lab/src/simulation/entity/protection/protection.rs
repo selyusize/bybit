@@ -11,7 +11,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 const HOUR_MS: u64 = 3_600_000;
-const HOLD_MS: u64 = 168 * HOUR_MS;
+pub(crate) const HOLD_MS: u64 = 168 * HOUR_MS;
 const ENTRY_MS: u64 = 2_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -209,10 +209,22 @@ fn price_is_fresh(price: PriceEvidence<'_>, at: u64, max_age: u64) -> bool {
     price.available_at_ms <= at && at - price.effective_at_ms <= max_age
 }
 
-fn stop_crossed(side: PositionSide, mark: Decimal, stop: Decimal) -> bool {
+pub(crate) fn stop_crossed(side: PositionSide, mark: Decimal, stop: Decimal) -> bool {
     match side {
         PositionSide::Long => mark <= stop,
         PositionSide::Short => mark >= stop,
+    }
+}
+
+pub(crate) fn channel_crossed(
+    side: PositionSide,
+    close: Decimal,
+    low: Option<Decimal>,
+    high: Option<Decimal>,
+) -> bool {
+    match side {
+        PositionSide::Long => low.is_some_and(|low| close < low),
+        PositionSide::Short => high.is_some_and(|high| close > high),
     }
 }
 
@@ -640,14 +652,12 @@ impl ProtectionState {
                             report.channel_bar_ms = Some(b.effective_at_ms);
                             report.channel_high = b.exit_channel_high;
                             report.channel_low = b.exit_channel_low;
-                            if match p.entry.side {
-                                PositionSide::Long => {
-                                    b.exit_channel_low.is_some_and(|low| b.close_price < low)
-                                }
-                                PositionSide::Short => {
-                                    b.exit_channel_high.is_some_and(|high| b.close_price > high)
-                                }
-                            } {
+                            if channel_crossed(
+                                p.entry.side,
+                                b.close_price,
+                                b.exit_channel_low,
+                                b.exit_channel_high,
+                            ) {
                                 reasons.push(ExitReason::Channel);
                             }
                         }

@@ -2,6 +2,7 @@ mod gate;
 #[allow(clippy::module_inception)]
 mod limits;
 mod model;
+mod reduction;
 mod valuation;
 
 pub use gate::{
@@ -9,6 +10,15 @@ pub use gate::{
     PositionGatePhase, PositionGateState,
 };
 pub(crate) use gate::{advance_gate, entry_denial, make_intent, reconcile_opening};
+pub use reduction::{
+    ReductionAssessment, ReductionChannel, ReductionDecision, ReductionDenial,
+    ReductionFinalization, ReductionIntent, ReductionMargin, ReductionMark, ReductionReason,
+    ReductionState,
+};
+pub(crate) use reduction::{
+    advance_reduction, advance_reduction_finalization, build_assessment, reconcile_reduction,
+    verified_open,
+};
 pub use valuation::ExitValuationMarket;
 pub(crate) use valuation::derive;
 

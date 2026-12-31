@@ -1,4 +1,7 @@
-use super::{LimitEntry, LimitObservation, LimitSpec, LimitState, LimitTechnical};
+use super::{
+    LimitEntry, LimitObservation, LimitSpec, LimitState, LimitTechnical, ReductionAssessment,
+    ReductionFinalization, ReductionState,
+};
 use crate::{
     Error,
     simulation::entity::{
@@ -20,6 +23,7 @@ pub enum PositionGatePhase {
     Flat,
     EntryPending,
     Open,
+    ExitPending,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -77,6 +81,8 @@ pub struct OpeningFinalization {
 pub enum PositionGateEvent {
     Admit(Box<EntryIntent>),
     FinalizeOpening(OpeningFinalization),
+    AssessReduction(Box<ReductionAssessment>),
+    FinalizeReduction(ReductionFinalization),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -89,6 +95,8 @@ pub struct PositionGateState {
     pub first_fill_ms: Option<u64>,
     pub reentry_after_ms: u64,
     pub ledger_pin: LedgerPin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reduction: Option<ReductionState>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -497,6 +505,7 @@ pub(crate) fn advance_gate(
                 first_fill_ms: None,
                 reentry_after_ms,
                 ledger_pin: pin.clone(),
+                reduction: None,
             });
         }
         PositionGateEvent::FinalizeOpening(f) => {
@@ -541,6 +550,12 @@ pub(crate) fn advance_gate(
             }
             g.remaining = f.quantity;
             g.ledger_pin = pin.clone();
+        }
+        PositionGateEvent::AssessReduction(assessment) => {
+            super::advance_reduction(spec, state, pin, now, assessment)?;
+        }
+        PositionGateEvent::FinalizeReduction(finalization) => {
+            super::advance_reduction_finalization(state, pin, now, finalization)?;
         }
     }
     // A gate transition never substitutes for the next reconciled valuation.

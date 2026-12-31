@@ -29,6 +29,55 @@ fn receipt(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= 512
 }
 
+pub(crate) fn valid_spec(config: &LimitSpec, decision: u64, m: ExitValuationMarket<'_>) -> bool {
+    let s = m.spec;
+    s.symbol == config.ledger.symbol
+        && m.terms.symbol() == s.symbol
+        && s.contract_type == "LinearPerpetual"
+        && s.status == "Trading"
+        && s.quote_coin == "USDT"
+        && s.settle_coin == "USDT"
+        && s.launch_time_ms > 0
+        && s.launch_time_ms <= decision
+        && (s.delivery_time_ms == 0 || s.delivery_time_ms > decision)
+        && s.min_price > Decimal::ZERO
+        && s.max_price >= s.min_price
+        && s.tick_size > Decimal::ZERO
+        && s.qty_step > Decimal::ZERO
+        && fresh(
+            m.stamp.effective_at_ms,
+            m.stamp.available_at_ms,
+            decision,
+            config.max_valuation_age_ms,
+        )
+        && receipt(&m.stamp.receipt)
+        && m.stamp.raw_sha256.len() == 64
+        && m.stamp.raw_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn valid_market(
+    config: &LimitSpec,
+    ledger: &Ledger,
+    decision: u64,
+    m: ExitValuationMarket<'_>,
+) -> bool {
+    let s = m.spec;
+    let book = m.book;
+    let age = config.max_valuation_age_ms;
+    valid_spec(config, decision, m)
+        && book.symbol == s.symbol
+        && s.launch_time_ms <= book.effective_at_ms
+        && ledger.view().open_quantity.checked_rem(s.qty_step) == Some(Decimal::ZERO)
+        && fresh(book.effective_at_ms, book.available_at_ms, decision, age)
+        && book.effective_at_ms >= config.start_ms
+        && book.effective_at_ms >= ledger.last_available_ms()
+        && m.stamp.effective_at_ms <= book.effective_at_ms
+        && receipt(book.receipt)
+        && valid_levels(book.bids, s, false)
+        && valid_levels(book.asks, s, true)
+        && book.bids[0].price < book.asks[0].price
+}
+
 pub(crate) fn derive(
     config: &LimitSpec,
     ledger: &Ledger,
@@ -66,36 +115,9 @@ pub(crate) fn derive(
     let s = m.spec;
     let book = m.book;
     let age = config.max_valuation_age_ms;
-    if s.symbol != config.ledger.symbol
-        || book.symbol != s.symbol
-        || m.terms.symbol() != s.symbol
-        || s.contract_type != "LinearPerpetual"
-        || s.status != "Trading"
-        || s.quote_coin != "USDT"
-        || s.settle_coin != "USDT"
-        || s.launch_time_ms == 0
-        || s.launch_time_ms > book.effective_at_ms
-        || (s.delivery_time_ms != 0 && s.delivery_time_ms <= decision)
-        || s.min_price <= Decimal::ZERO
-        || s.max_price < s.min_price
-        || s.tick_size <= Decimal::ZERO
-        || s.qty_step <= Decimal::ZERO
-        || v.open_quantity.checked_rem(s.qty_step) != Some(Decimal::ZERO)
-        || !fresh(book.effective_at_ms, book.available_at_ms, decision, age)
-        || book.effective_at_ms < config.start_ms
-        // A book before the latest fill or adjustment cannot value that newer wallet.
-        || book.effective_at_ms < ledger_at
+    if !valid_market(config, ledger, decision, m)
         || !fresh(mark.effective_at_ms, mark.available_at_ms, decision, age)
         || mark.price <= Decimal::ZERO
-        || !fresh(m.stamp.effective_at_ms, m.stamp.available_at_ms, decision, age)
-        || m.stamp.effective_at_ms > book.effective_at_ms
-        || !receipt(&m.stamp.receipt)
-        || !receipt(book.receipt)
-        || m.stamp.raw_sha256.len() != 64
-        || !m.stamp.raw_sha256.bytes().all(|b| b.is_ascii_hexdigit())
-        || !valid_levels(book.bids, s, false)
-        || !valid_levels(book.asks, s, true)
-        || book.bids[0].price >= book.asks[0].price
     {
         return Ok(None);
     }

@@ -83,7 +83,7 @@ pub enum TrendRegime {
     },
 }
 
-#[derive(Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct TrendReport {
     pub model_version: &'static str,
     pub symbol: String,

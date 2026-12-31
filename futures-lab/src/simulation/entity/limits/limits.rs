@@ -17,6 +17,7 @@ const MAX_ENTRIES: usize = 16_384;
 const LEGACY_VERSION: u8 = 1;
 const DERIVED_VERSION: u8 = 2;
 const GATE_VERSION: u8 = 3;
+const REDUCTION_VERSION: u8 = 4;
 
 pub(crate) enum Prepared {
     Duplicate(u64),
@@ -324,7 +325,19 @@ impl LimitBook {
         } else {
             advance(&self.spec, &mut state, &observation)?;
         }
-        let version = if observation.position_event.is_some()
+        let version = if matches!(
+            &observation.position_event,
+            Some(
+                super::PositionGateEvent::AssessReduction(_)
+                    | super::PositionGateEvent::FinalizeReduction(_)
+            )
+        ) || self
+            .entries
+            .last()
+            .is_some_and(|e| e.row.version == REDUCTION_VERSION)
+        {
+            REDUCTION_VERSION
+        } else if observation.position_event.is_some()
             || self
                 .entries
                 .last()
@@ -356,7 +369,8 @@ impl LimitBook {
             match version {
                 LEGACY_VERSION => b"F1-limits-v1-row\0",
                 DERIVED_VERSION => b"F1-limits-v2-row\0",
-                _ => b"F1-limits-v3-row\0",
+                GATE_VERSION => b"F1-limits-v3-row\0",
+                _ => b"F1-limits-v4-row\0",
             },
             self.pin().journal_sha256.as_bytes(),
             &row,

@@ -74,6 +74,8 @@ pub enum LimitHalt {
     CapitalExhausted,
     ObservationConflict,
     LedgerConflict,
+    ModeledLiquidation,
+    TrendConflict,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

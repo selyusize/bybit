@@ -7,7 +7,7 @@ use crate::{
     },
 };
 use rust_decimal::{Decimal, RoundingStrategy};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const MODEL_VERSION: &str = "bybit_uta_isolated_linear_2025_09_02_v1";
 const EFFECTIVE_FROM_MS: u64 = 1_756_771_200_000;
@@ -34,7 +34,7 @@ pub struct MarginRequest<'a> {
     pub max_mark_age_ms: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LiquidationBoundary {
     Positive { price: Decimal, tier_id: u64 },
@@ -43,7 +43,7 @@ pub enum LiquidationBoundary {
     OutsideKnownTiers,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MarginStatus {
     WithinModel,

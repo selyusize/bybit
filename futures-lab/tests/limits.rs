@@ -999,6 +999,17 @@ fn gate_candidate_with(
     futures_lab::ProtectionSession,
     futures_lab::ProtectionReport,
 ) {
+    gate_candidate_side(signal, prior, false)
+}
+
+fn gate_candidate_side(
+    signal: u64,
+    prior: Option<futures_lab::ProtectionSession>,
+    short: bool,
+) -> (
+    futures_lab::ProtectionSession,
+    futures_lab::ProtectionReport,
+) {
     use futures_lab::{
         Candle, CandleInterval, CandleKind, CandleValues, DatasetAvailability, PriceEvidence,
         ProtectionAction, ProtectionEvent, ProtectionObservation, TrendExposure, TrendInput,
@@ -1009,7 +1020,9 @@ fn gate_candidate_with(
     let mut last = None;
     for i in 0..21 {
         let start_ms = signal - (21 - i) * HOUR;
-        let (high, low, close) = if i == 20 {
+        let (high, low, close) = if i == 20 && short {
+            ("9.95", "9.8", "9.8")
+        } else if i == 20 {
             ("10.1", "9.95", "10.1")
         } else {
             ("10", "9.9", "9.95")
@@ -1055,7 +1068,7 @@ fn gate_candidate_with(
     });
     let mark = PriceEvidence {
         symbol: "ETHUSDT",
-        price: d("10.1"),
+        price: d(if short { "9.8" } else { "10.1" }),
         effective_at_ms: now,
         available_at_ms: now,
         receipt: "entry-mark",
@@ -1064,11 +1077,14 @@ fn gate_candidate_with(
         .apply(ProtectionEvent::Observe(ProtectionObservation {
             now_ms: now,
             bar: Some(&report),
-            best_ask: Some(PriceEvidence {
+            best_ask: (!short).then_some(PriceEvidence {
                 receipt: "entry-ask",
                 ..mark
             }),
-            best_bid: None,
+            best_bid: short.then_some(PriceEvidence {
+                receipt: "entry-bid",
+                ..mark
+            }),
             mark: Some(mark),
             possible_liquidation: false,
             emergency_reduction: false,
@@ -1133,12 +1149,22 @@ fn gate_admit(
         raw_sha256: "c".repeat(64),
         receipt: "spec".into(),
     };
+    let reference = report.reference_price.unwrap();
+    let short = report.side == Some(futures_lab::PositionSide::Short);
     let bids = [BookLevel {
-        price: d("10.09"),
+        price: if short {
+            reference
+        } else {
+            reference - d("0.01")
+        },
         quantity: d("10"),
     }];
     let asks = [BookLevel {
-        price: d("10.1"),
+        price: if short {
+            reference + d("0.01")
+        } else {
+            reference
+        },
         quantity: d("10"),
     }];
     let estimate = FundingEstimate {
@@ -1623,4 +1649,916 @@ fn opening_reconciliation_accepts_late_known_cash_adjustments_without_addon() {
     assert_eq!(gate.ledger_pin, ledger.pin());
     assert_eq!(ledger.view().funding_net, d("-0.00101"));
     assert_eq!(ledger.view().fees_paid, d("0.000606"));
+}
+
+fn gate_open(
+    limits: &mut futures_lab::LimitSession,
+    ledger: &mut futures_lab::LedgerSession,
+) -> futures_lab::EntryIntent {
+    use futures_lab::{EntryDecision, LedgerEvent};
+    let (p, r) = gate_candidate(START + 3_600_000);
+    let at = r.decision_at_ms;
+    limits
+        .observe_ledger(ledger, "first", at, true, None)
+        .unwrap();
+    let EntryDecision::Admitted(intent) = gate_admit(limits, ledger, &p, &r) else {
+        panic!("no admission")
+    };
+    ledger
+        .apply(LedgerEvent::OpenFill {
+            position_epoch: intent.epoch,
+            intent_id: intent.intent_id.clone(),
+            fill_id: "all".into(),
+            side: intent.candidate.side,
+            quantity: intent.quantity,
+            price: d("10.1"),
+            fee_rate: d("0.00055"),
+            collateral: intent.quantity * d("10.1"),
+            close_reserve: d("0.01"),
+            effective_at_ms: at + 1,
+            available_at_ms: at + 1,
+        })
+        .unwrap();
+    ledger
+        .apply(LedgerEvent::FinishOpening {
+            position_epoch: intent.epoch,
+            intent_id: intent.intent_id.clone(),
+            available_at_ms: at + 2,
+        })
+        .unwrap();
+    limits
+        .finalize_entry(ledger, &intent.intent_id, at + 2, true)
+        .unwrap();
+    *intent
+}
+
+fn gate_mark(ledger: &mut futures_lab::LedgerSession, epoch: u64, now: u64, price: &str) {
+    ledger
+        .apply(futures_lab::LedgerEvent::Mark {
+            position_epoch: epoch,
+            mark_id: format!("mark-{now}"),
+            price: d(price),
+            effective_at_ms: now,
+            available_at_ms: now,
+        })
+        .unwrap();
+}
+
+fn with_reduction_market<T>(
+    now: u64,
+    bid: &str,
+    ask: &str,
+    quantity: Decimal,
+    run: impl FnOnce(futures_lab::ExitValuationMarket<'_>) -> T,
+) -> T {
+    use futures_lab::{BookEvidence, BookLevel, CostProfile, ExitValuationMarket, Stamp};
+    let spec = market_spec();
+    let mut terms = market_terms();
+    terms
+        .append_tier(futures_lab::TermVersion {
+            revision: 1,
+            effective_from_ms: START,
+            effective_until_ms: START + 8 * DAY,
+            available_at_ms: START,
+            source_ref: "exit-tier".into(),
+            evidence: futures_lab::EvidenceKind::Scenario,
+            value: futures_lab::RiskSchedule {
+                tiers: vec![futures_lab::RiskTier {
+                    id: 1,
+                    symbol: "ETHUSDT".into(),
+                    limit_notional: d("100000"),
+                    maintenance_margin_percent: d("0.5"),
+                    initial_margin_percent: d("2"),
+                    lowest: true,
+                    max_leverage: d("50"),
+                    maintenance_margin_deduction: Decimal::ZERO,
+                }],
+            },
+        })
+        .unwrap();
+    let stamp = Stamp {
+        effective_at_ms: now,
+        available_at_ms: now,
+        raw_sha256: "d".repeat(64),
+        receipt: "exit-spec".into(),
+    };
+    let bids = [BookLevel {
+        price: d(bid),
+        quantity,
+    }];
+    let asks = [BookLevel {
+        price: d(ask),
+        quantity,
+    }];
+    let receipt = format!("exit-book-{now}");
+    run(ExitValuationMarket {
+        spec: &spec,
+        stamp: &stamp,
+        terms: &terms,
+        profile: CostProfile::Baseline,
+        book: BookEvidence {
+            symbol: "ETHUSDT",
+            effective_at_ms: now,
+            available_at_ms: now,
+            receipt: &receipt,
+            bids: &bids,
+            asks: &asks,
+        },
+    })
+}
+
+fn reduce_at(
+    limits: &mut futures_lab::LimitSession,
+    ledger: &futures_lab::LedgerSession,
+    now: u64,
+    quantity: Decimal,
+) -> futures_lab::ReductionDecision {
+    with_reduction_market(now, "10.09", "10.1", quantity, |market| {
+        limits
+            .request_reduction(ledger, now, Some(market), None)
+            .unwrap()
+    })
+}
+
+#[test]
+fn halted_financial_state_permits_only_one_verified_reduction_and_retry() {
+    use futures_lab::{
+        LedgerEvent, PositionGatePhase, ReductionDecision, ReductionDenial, ReductionReason,
+    };
+    let dir = tempdir().unwrap();
+    let ledger_path = dir.path().join("ledger.ndjson");
+    let path = dir.path().join("limits.ndjson");
+    let mut ledger = create_ledger(&ledger_path, spec()).unwrap();
+    let mut limits = create_limits(&path, configuration()).unwrap();
+    let opened = gate_open(&mut limits, &mut ledger);
+    let q = opened.quantity;
+    let at = opened.candidate.decision_ms + 3;
+    gate_mark(&mut ledger, opened.epoch, at, "100");
+    with_reduction_market(at, "99.99", "100", q, |m| {
+        limits
+            .observe_ledger(&ledger, "peak", at, true, Some(m))
+            .unwrap();
+    });
+    let peak = limits.state().high_water;
+    let at = at + 1;
+    gate_mark(&mut ledger, opened.epoch, at, "10.1");
+    with_reduction_market(at, "10.09", "10.1", q, |m| {
+        limits
+            .observe_ledger(&ledger, "drawdown", at, true, Some(m))
+            .unwrap();
+    });
+    assert!(limits.state().halt_reasons.contains(&LimitHalt::Drawdown));
+    assert!(!limits.verified_financial_ready_at(&ledger, at));
+    // Full valuation unavailable, but the independent book permits one step of reduction.
+    let at = at + 1;
+    with_reduction_market(at, "10.09", "10.1", d("0.1"), |m| {
+        limits
+            .observe_ledger(&ledger, "shallow", at, true, Some(m))
+            .unwrap();
+    });
+    assert_eq!(limits.state().current_equity, None);
+    let ReductionDecision::Admitted(first) = reduce_at(&mut limits, &ledger, at, d("0.1")) else {
+        panic!("no reduction")
+    };
+    assert_eq!(first.quantity, d("0.1"));
+    assert!(first.reasons.contains(&ReductionReason::FinancialLimit));
+    assert!(first.reduce_only);
+    assert_eq!(
+        limits.state().position_gate.as_ref().unwrap().phase,
+        PositionGatePhase::ExitPending
+    );
+    let pin = limits.pin();
+    assert!(matches!(
+        reduce_at(&mut limits, &ledger, at, d("1")),
+        ReductionDecision::Waiting {
+            reason: ReductionDenial::Pending,
+            ..
+        }
+    ));
+    assert_eq!(limits.pin(), pin);
+    drop(limits);
+    let mut limits = open_limits(&path, &pin).unwrap();
+    assert!(matches!(
+        reduce_at(&mut limits, &ledger, at + 1, d("1")),
+        ReductionDecision::Waiting {
+            reason: ReductionDenial::Pending,
+            ..
+        }
+    ));
+    ledger
+        .apply(LedgerEvent::CloseFill {
+            position_epoch: opened.epoch,
+            intent_id: first.intent_id.clone(),
+            fill_id: "partial".into(),
+            quantity: d("0.1"),
+            price: d("10.09"),
+            fee_rate: d("0.00055"),
+            effective_at_ms: at + 1,
+            available_at_ms: at + 1,
+        })
+        .unwrap();
+    gate_mark(
+        &mut ledger,
+        opened.epoch,
+        at + 1,
+        &opened.candidate.stop.to_string(),
+    );
+    assert!(matches!(
+        reduce_at(&mut limits, &ledger, at + 1, q),
+        ReductionDecision::Waiting {
+            reason: ReductionDenial::Pending,
+            ..
+        }
+    ));
+    assert!(
+        limits
+            .state()
+            .position_gate
+            .as_ref()
+            .unwrap()
+            .reduction
+            .as_ref()
+            .unwrap()
+            .reasons
+            .contains(&ReductionReason::Stop)
+    );
+    assert!(
+        limits
+            .finalize_reduction(&ledger, &first.intent_id, at + 1, false)
+            .is_err()
+    );
+    limits
+        .finalize_reduction(&ledger, &first.intent_id, at + 1, true)
+        .unwrap();
+    assert_eq!(
+        limits.state().position_gate.as_ref().unwrap().remaining,
+        q - d("0.1")
+    );
+    let pin = limits.pin();
+    assert_eq!(
+        limits
+            .finalize_reduction(&ledger, &first.intent_id, at + 1, true)
+            .unwrap(),
+        futures_lab::LimitOutcome::Duplicate { ordinal: pin.rows }
+    );
+    let ReductionDecision::Admitted(second) = reduce_at(&mut limits, &ledger, at + 2, q) else {
+        panic!("no retry")
+    };
+    assert_ne!(second.intent_id, first.intent_id);
+    assert_eq!(second.quantity, q - d("0.1"));
+    limits
+        .finalize_reduction(&ledger, &second.intent_id, at + 3, true)
+        .unwrap();
+    assert!(matches!(
+        with_reduction_market(at + 2, "10.09", "10.1", q, |market| limits
+            .request_reduction(&ledger, at + 3, Some(market), None)
+            .unwrap()),
+        ReductionDecision::Waiting {
+            reason: ReductionDenial::AwaitFreshQuote,
+            ..
+        }
+    ));
+    let ReductionDecision::Admitted(third) = reduce_at(&mut limits, &ledger, at + 4, q) else {
+        panic!("no retry")
+    };
+    limits
+        .finalize_reduction(&ledger, &third.intent_id, at + 5, true)
+        .unwrap();
+    let state = limits
+        .state()
+        .position_gate
+        .as_ref()
+        .unwrap()
+        .reduction
+        .as_ref()
+        .unwrap();
+    assert!(state.alert_latched);
+    assert_eq!(state.consecutive_no_fill, 2);
+    let ReductionDecision::Admitted(last) = reduce_at(&mut limits, &ledger, at + 6, q) else {
+        panic!("no final")
+    };
+    ledger
+        .apply(LedgerEvent::CloseFill {
+            position_epoch: opened.epoch,
+            intent_id: last.intent_id.clone(),
+            fill_id: "rest".into(),
+            quantity: last.quantity,
+            price: d("10.09"),
+            fee_rate: d("0.00055"),
+            effective_at_ms: at + 7,
+            available_at_ms: at + 7,
+        })
+        .unwrap();
+    limits
+        .finalize_reduction(&ledger, &last.intent_id, at + 7, true)
+        .unwrap();
+    assert_eq!(
+        limits.state().position_gate.as_ref().unwrap().phase,
+        PositionGatePhase::Flat
+    );
+    assert_eq!(limits.state().high_water, peak);
+    assert!(limits.state().halt_reasons.contains(&LimitHalt::Drawdown));
+    assert!(ledger.view().open_quantity.is_zero());
+}
+
+#[test]
+fn crossed_stop_is_latched_without_quote_and_survives_restart() {
+    use futures_lab::{ReductionDecision, ReductionDenial, ReductionReason};
+    let dir = tempdir().unwrap();
+    let mut ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+    let path = dir.path().join("limits.ndjson");
+    let mut limits = create_limits(&path, configuration()).unwrap();
+    let opened = gate_open(&mut limits, &mut ledger);
+    let now = opened.candidate.decision_ms + 3;
+    gate_mark(
+        &mut ledger,
+        opened.epoch,
+        now,
+        &opened.candidate.stop.to_string(),
+    );
+    let result = limits.request_reduction(&ledger, now, None, None).unwrap();
+    assert!(matches!(
+        result,
+        ReductionDecision::Waiting {
+            reason: ReductionDenial::QuoteUnavailable,
+            ..
+        }
+    ));
+    assert!(
+        limits
+            .state()
+            .position_gate
+            .as_ref()
+            .unwrap()
+            .reduction
+            .as_ref()
+            .unwrap()
+            .reasons
+            .contains(&ReductionReason::Stop)
+    );
+    let pin = limits.pin();
+    drop(limits);
+    let mut limits = open_limits(&path, &pin).unwrap();
+    gate_mark(&mut ledger, opened.epoch, now + 1, "10.2");
+    let ReductionDecision::Admitted(intent) =
+        reduce_at(&mut limits, &ledger, now + 1, opened.quantity)
+    else {
+        panic!("lost stop")
+    };
+    assert!(intent.reasons.contains(&ReductionReason::Stop));
+    assert_eq!(intent.quantity, opened.quantity);
+}
+
+#[test]
+fn v3_prefix_and_goal_invariance_survive_protective_exit_and_new_epoch() {
+    use futures_lab::{EntryDecision, LedgerEvent, LimitPin, ReductionDecision, ReductionReason};
+    let mut baseline = None;
+    for target in ["5", "10"] {
+        let dir = tempdir().unwrap();
+        let goal = dir.path().join("goal.json");
+        std::fs::write(
+            &goal,
+            format!(r#"{{"initial_rub":"10000","weekly_return_percent":"{target}","weeks":52}}"#),
+        )
+        .unwrap();
+        let report = futures_lab::run(["goal".into(), goal.into_os_string()]).unwrap();
+        assert_eq!(
+            serde_json::to_value(report).unwrap()["weekly_return_percent"],
+            target
+        );
+        let path = dir.path().join("limits.ndjson");
+        let v3 = include_bytes!("fixtures/limits-v3.ndjson");
+        std::fs::write(&path, v3).unwrap();
+        let pin = LimitPin {
+            rows: 3,
+            journal_sha256: "52b2a46a3ff1ba9e290bd5c2f6589d94fb5ea76faaf9b58631667a24ade2d1d3"
+                .into(),
+        };
+        let ledger_path = dir.path().join("ledger.ndjson");
+        std::fs::write(
+            &ledger_path,
+            include_bytes!("fixtures/ledger-v3-open.ndjson"),
+        )
+        .unwrap();
+        let ledger_pin = LedgerPin {
+            rows: 2,
+            journal_sha256: "a462cd7131f0609b4cd833622901c694272641e7dbe13cd4b9fcd1fd881f9919"
+                .into(),
+        };
+        let mut ledger = futures_lab::open_ledger(&ledger_path, Some(&ledger_pin)).unwrap();
+        let mut limits = open_limits(&path, &pin).unwrap();
+        let opening = limits.state().position_gate.as_ref().unwrap().entry.clone();
+        let now = opening.candidate.decision_ms + 3;
+        gate_mark(
+            &mut ledger,
+            opening.epoch,
+            now,
+            &opening.candidate.stop.to_string(),
+        );
+        let ReductionDecision::Admitted(exit) =
+            reduce_at(&mut limits, &ledger, now, opening.quantity)
+        else {
+            panic!("no exit")
+        };
+        assert!(exit.reasons.contains(&ReductionReason::Stop));
+        assert_eq!(limits.entries()[2].row.version, 3);
+        assert_eq!(limits.entries()[3].row.version, 4);
+        ledger
+            .apply(LedgerEvent::CloseFill {
+                position_epoch: opening.epoch,
+                intent_id: exit.intent_id.clone(),
+                fill_id: "exit".into(),
+                quantity: exit.quantity,
+                price: d("10.09"),
+                fee_rate: d("0.00055"),
+                effective_at_ms: now + 1,
+                available_at_ms: now + 1,
+            })
+            .unwrap();
+        limits
+            .finalize_reduction(&ledger, &exit.intent_id, now + 1, true)
+            .unwrap();
+        let checkpoint = limits.pin();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(v3));
+        if let Some((prior, prior_pin, prior_bytes)) = &baseline {
+            assert_eq!(prior, &exit);
+            assert_eq!(prior_pin, &checkpoint);
+            assert_eq!(prior_bytes, &bytes);
+        } else {
+            baseline = Some((exit, checkpoint.clone(), bytes));
+        }
+        drop(limits);
+        let mut limits = open_limits(&path, &pin).unwrap();
+        assert_eq!(limits.pin(), checkpoint);
+        let (p, r) = gate_candidate(opening.candidate.signal_ms + 3_600_000);
+        limits
+            .observe_ledger(&ledger, "flat-reconciled", r.decision_at_ms, true, None)
+            .unwrap();
+        let EntryDecision::Admitted(next) = gate_admit(&mut limits, &ledger, &p, &r) else {
+            panic!("new epoch denied")
+        };
+        assert_eq!(next.epoch, opening.epoch + 1);
+        assert!(
+            limits
+                .state()
+                .position_gate
+                .as_ref()
+                .unwrap()
+                .reduction
+                .is_none()
+        );
+        assert_eq!(limits.entries().last().unwrap().row.version, 4);
+    }
+}
+
+#[test]
+fn holding_limit_is_inclusive_and_missing_mark_does_not_fake_a_close() {
+    use futures_lab::{ReductionDecision, ReductionDenial, ReductionReason};
+    let dir = tempdir().unwrap();
+    let mut ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+    let mut limits = create_limits(&dir.path().join("limits.ndjson"), configuration()).unwrap();
+    let entry = gate_open(&mut limits, &mut ledger);
+    let elapsed = entry.candidate.decision_ms + 1 + 168 * 3_600_000;
+    assert!(matches!(
+        limits
+            .request_reduction(&ledger, elapsed - 1, None, None)
+            .unwrap(),
+        ReductionDecision::Waiting {
+            reason: ReductionDenial::NoTrigger,
+            ..
+        }
+    ));
+    assert!(matches!(
+        limits
+            .request_reduction(&ledger, elapsed, None, None)
+            .unwrap(),
+        ReductionDecision::Waiting {
+            reason: ReductionDenial::QuoteUnavailable,
+            ..
+        }
+    ));
+    assert!(ledger.view().mark.is_none());
+    assert_eq!(ledger.view().open_quantity, entry.quantity);
+    let ReductionDecision::Admitted(intent) =
+        reduce_at(&mut limits, &ledger, elapsed + 1, entry.quantity)
+    else {
+        panic!("holding exit missing")
+    };
+    assert_eq!(intent.reasons, vec![ReductionReason::HoldingLimit]);
+}
+
+#[test]
+fn reduction_rejects_wrong_id_excess_price_and_unknown_residual() {
+    use futures_lab::{LedgerEvent, PositionGatePhase, ReductionDecision, ReductionDenial};
+    for variant in ["wrong-id", "excess", "outside-limit"] {
+        let dir = tempdir().unwrap();
+        let mut ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+        let mut limits = create_limits(&dir.path().join("limits.ndjson"), configuration()).unwrap();
+        let opened = gate_open(&mut limits, &mut ledger);
+        let now = opened.candidate.decision_ms + 3;
+        gate_mark(
+            &mut ledger,
+            opened.epoch,
+            now,
+            &opened.candidate.stop.to_string(),
+        );
+        let ReductionDecision::Admitted(exit) = reduce_at(&mut limits, &ledger, now, d("0.1"))
+        else {
+            panic!("no exit")
+        };
+        let id = if variant == "wrong-id" {
+            "wrong".into()
+        } else {
+            exit.intent_id.clone()
+        };
+        let q = if variant == "excess" {
+            d("0.2")
+        } else {
+            d("0.1")
+        };
+        let price = if variant == "outside-limit" {
+            d("9")
+        } else {
+            d("10.09")
+        };
+        ledger
+            .apply(LedgerEvent::CloseFill {
+                position_epoch: opened.epoch,
+                intent_id: id,
+                fill_id: "unverified".into(),
+                quantity: q,
+                price,
+                fee_rate: d("0.00055"),
+                effective_at_ms: now + 1,
+                available_at_ms: now + 1,
+            })
+            .unwrap();
+        let pin = limits.pin();
+        assert!(
+            limits
+                .finalize_reduction(&ledger, &exit.intent_id, now + 1, true)
+                .is_err(),
+            "{variant}"
+        );
+        assert_eq!(limits.pin(), pin);
+        assert_eq!(
+            limits.state().position_gate.as_ref().unwrap().phase,
+            PositionGatePhase::ExitPending
+        );
+        assert!(matches!(
+            reduce_at(&mut limits, &ledger, now + 2, d("1")),
+            ReductionDecision::Waiting {
+                reason: ReductionDenial::Pending,
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn modeled_liquidation_has_priority_and_halts_version_even_without_usable_book() {
+    use futures_lab::{
+        EntryDecision, LedgerEvent, ReductionDecision, ReductionDenial, ReductionReason,
+    };
+    let dir = tempdir().unwrap();
+    let mut ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+    let mut limits = create_limits(&dir.path().join("limits.ndjson"), configuration()).unwrap();
+    let (p, r) = gate_candidate_side(START + 3_600_000, None, true);
+    let at = r.decision_at_ms;
+    limits
+        .observe_ledger(&ledger, "first", at, true, None)
+        .unwrap();
+    let EntryDecision::Admitted(entry) = gate_admit(&mut limits, &ledger, &p, &r) else {
+        panic!("short size not admitted")
+    };
+    let price = entry.candidate.reference;
+    ledger
+        .apply(LedgerEvent::OpenFill {
+            position_epoch: entry.epoch,
+            intent_id: entry.intent_id.clone(),
+            fill_id: "short".into(),
+            side: entry.candidate.side,
+            quantity: entry.quantity,
+            price,
+            fee_rate: d("0.00055"),
+            collateral: entry.quantity * price,
+            close_reserve: entry.close_reserve,
+            effective_at_ms: at + 1,
+            available_at_ms: at + 1,
+        })
+        .unwrap();
+    ledger
+        .apply(LedgerEvent::FinishOpening {
+            position_epoch: entry.epoch,
+            intent_id: entry.intent_id.clone(),
+            available_at_ms: at + 2,
+        })
+        .unwrap();
+    limits
+        .finalize_entry(&ledger, &entry.intent_id, at + 2, true)
+        .unwrap();
+    let now = at + 3;
+    gate_mark(&mut ledger, entry.epoch, now, "30");
+    let result = with_reduction_market(now, "29.99", "30", entry.quantity, |mut m| {
+        m.book.bids = &[];
+        limits
+            .request_reduction(&ledger, now, Some(m), None)
+            .unwrap()
+    });
+    assert!(matches!(
+        result,
+        ReductionDecision::Waiting {
+            reason: ReductionDenial::QuoteUnavailable,
+            ..
+        }
+    ));
+    assert!(
+        limits
+            .state()
+            .halt_reasons
+            .contains(&LimitHalt::ModeledLiquidation)
+    );
+    assert_eq!(
+        limits
+            .state()
+            .position_gate
+            .as_ref()
+            .unwrap()
+            .reduction
+            .as_ref()
+            .unwrap()
+            .reasons[0],
+        ReductionReason::Liquidation
+    );
+    let result = with_reduction_market(now + 1, "29.99", "30", entry.quantity, |m| {
+        limits
+            .request_reduction(&ledger, now + 1, Some(m), None)
+            .unwrap()
+    });
+    let ReductionDecision::Admitted(exit) = result else {
+        panic!("no protective buy")
+    };
+    assert_eq!(exit.reasons[0], ReductionReason::Liquidation);
+    assert_eq!(exit.side, futures_lab::PositionSide::Short);
+    assert!(exit.scenario_price >= exit.best_price && exit.scenario_price <= exit.limit_price);
+}
+
+#[test]
+fn channel_equality_does_not_reduce_strict_break_and_conflict_do() {
+    use futures_lab::{
+        Candle, CandleInterval, CandleKind, CandleValues, DatasetAvailability, ReductionDecision,
+        ReductionDenial, ReductionReason, TrendExposure, TrendInput, create_trend,
+    };
+    let dir = tempdir().unwrap();
+    let mut ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+    let mut limits = create_limits(&dir.path().join("limits.ndjson"), configuration()).unwrap();
+    let entry = gate_open(&mut limits, &mut ledger);
+    let mut trend = create_trend("ETHUSDT", DatasetAvailability::SyntheticFixture).unwrap();
+    let hour = 3_600_000;
+    let start = entry.candidate.signal_ms + hour;
+    let make_bar = |i: u64, low: &str, close: &str| {
+        let start_ms = start + i * hour;
+        Candle {
+            start_ms,
+            effective_at_ms: start_ms + hour,
+            available_at_ms: start_ms + hour + 100,
+            values: CandleValues {
+                open: d(close),
+                high: d("10.2"),
+                low: d(low),
+                close: d(close),
+                volume_base: Some(d("1")),
+                turnover_quote: Some(d("10")),
+            },
+            receipt: format!("exit-bar-{i}"),
+        }
+    };
+    for i in 0..11 {
+        let c = make_bar(i, "9.9", if i == 10 { "9.9" } else { "10" });
+        let report = trend
+            .observe(TrendInput {
+                symbol: "ETHUSDT",
+                kind: CandleKind::Contract,
+                interval: CandleInterval::Hour,
+                finalized: true,
+                candle: &c,
+                decision_at_ms: c.available_at_ms,
+                exposure: TrendExposure::Position,
+            })
+            .unwrap();
+        if i == 10 {
+            assert_eq!(report.exit_channel_low, Some(d("9.9")));
+            assert!(matches!(
+                limits
+                    .request_reduction(&ledger, c.available_at_ms, None, Some(&trend))
+                    .unwrap(),
+                ReductionDecision::Waiting {
+                    reason: ReductionDenial::NoTrigger,
+                    ..
+                }
+            ));
+        }
+    }
+    let c = make_bar(11, "9.8", "9.8");
+    trend
+        .observe(TrendInput {
+            symbol: "ETHUSDT",
+            kind: CandleKind::Contract,
+            interval: CandleInterval::Hour,
+            finalized: true,
+            candle: &c,
+            decision_at_ms: c.available_at_ms,
+            exposure: TrendExposure::Position,
+        })
+        .unwrap();
+    assert!(matches!(
+        limits
+            .request_reduction(&ledger, c.available_at_ms, None, Some(&trend))
+            .unwrap(),
+        ReductionDecision::Waiting {
+            reason: ReductionDenial::QuoteUnavailable,
+            ..
+        }
+    ));
+    let ReductionDecision::Admitted(exit) =
+        reduce_at(&mut limits, &ledger, c.available_at_ms + 1, entry.quantity)
+    else {
+        panic!("no channel exit")
+    };
+    assert_eq!(exit.reasons, vec![ReductionReason::Channel]);
+    let changed = make_bar(11, "9.7", "9.7");
+    trend
+        .observe(TrendInput {
+            symbol: "ETHUSDT",
+            kind: CandleKind::Contract,
+            interval: CandleInterval::Hour,
+            finalized: true,
+            candle: &changed,
+            decision_at_ms: c.available_at_ms + 2,
+            exposure: TrendExposure::Position,
+        })
+        .unwrap();
+    assert!(matches!(
+        limits
+            .request_reduction(&ledger, c.available_at_ms + 2, None, Some(&trend))
+            .unwrap(),
+        ReductionDecision::Waiting {
+            reason: ReductionDenial::Pending,
+            ..
+        }
+    ));
+    assert!(
+        limits
+            .state()
+            .halt_reasons
+            .contains(&LimitHalt::TrendConflict)
+    );
+    let state = limits
+        .state()
+        .position_gate
+        .as_ref()
+        .unwrap()
+        .reduction
+        .as_ref()
+        .unwrap();
+    assert!(state.reasons.contains(&ReductionReason::Emergency));
+    assert_eq!(
+        state.last_attempt.as_ref().unwrap().intent_id,
+        exit.intent_id
+    );
+}
+
+#[test]
+fn stale_mark_is_not_a_stop_and_detached_ledger_never_reduces() {
+    use futures_lab::{ReductionDecision, ReductionDenial};
+    let dir = tempdir().unwrap();
+    let ledger_path = dir.path().join("ledger.ndjson");
+    let mut ledger = create_ledger(&ledger_path, spec()).unwrap();
+    let mut limits = create_limits(&dir.path().join("limits.ndjson"), configuration()).unwrap();
+    let entry = gate_open(&mut limits, &mut ledger);
+    let now = entry.candidate.decision_ms + 3;
+    gate_mark(
+        &mut ledger,
+        entry.epoch,
+        now,
+        &entry.candidate.stop.to_string(),
+    );
+    assert!(matches!(
+        reduce_at(&mut limits, &ledger, now + 501, entry.quantity),
+        ReductionDecision::Waiting {
+            reason: ReductionDenial::NoTrigger,
+            ..
+        }
+    ));
+    gate_mark(
+        &mut ledger,
+        entry.epoch,
+        now + 502,
+        &entry.candidate.stop.to_string(),
+    );
+    let result = with_reduction_market(now, "10.09", "10.1", entry.quantity, |market| {
+        limits
+            .request_reduction(&ledger, now + 502, Some(market), None)
+            .unwrap()
+    });
+    assert!(matches!(
+        result,
+        ReductionDecision::Waiting {
+            reason: ReductionDenial::QuoteUnavailable,
+            ..
+        }
+    ));
+    let pin = limits.pin();
+    std::fs::rename(ledger_path, dir.path().join("gone")).unwrap();
+    assert!(matches!(
+        reduce_at(&mut limits, &ledger, now + 503, entry.quantity),
+        ReductionDecision::Waiting {
+            reason: ReductionDenial::UntrackedLedger,
+            ..
+        }
+    ));
+    assert_eq!(limits.pin(), pin);
+}
+
+#[test]
+fn daily_limit_without_drawdown_still_enables_protection() {
+    use futures_lab::{ReductionDecision, ReductionReason};
+    let dir = tempdir().unwrap();
+    let mut ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+    let mut limits = create_limits(&dir.path().join("limits.ndjson"), configuration()).unwrap();
+    let entry = gate_open(&mut limits, &mut ledger);
+    let at = entry.candidate.decision_ms + 3;
+    let bid = (entry.candidate.reference - d("1.1") / entry.quantity).round_dp(2);
+    let ask = bid + d("0.01");
+    assert!(bid > d("0.01"));
+    gate_mark(&mut ledger, entry.epoch, at, &bid.to_string());
+    with_reduction_market(
+        at,
+        &bid.to_string(),
+        &ask.to_string(),
+        entry.quantity,
+        |market| {
+            limits
+                .observe_ledger(&ledger, "day-loss", at, true, Some(market))
+                .unwrap();
+        },
+    );
+    assert!(limits.state().day.loss_latched);
+    assert!(!limits.state().week.loss_latched);
+    assert!(limits.state().halt_reasons.is_empty());
+    assert!(!limits.verified_financial_ready_at(&ledger, at));
+    let ReductionDecision::Admitted(exit) = with_reduction_market(
+        at,
+        &bid.to_string(),
+        &ask.to_string(),
+        entry.quantity,
+        |market| {
+            limits
+                .request_reduction(&ledger, at, Some(market), None)
+                .unwrap()
+        },
+    ) else {
+        panic!("daily lock prevented protection")
+    };
+    assert!(exit.reasons.contains(&ReductionReason::FinancialLimit));
+}
+
+#[test]
+fn unavailable_risk_storage_preserves_reason_and_does_not_confirm_reduction() {
+    use futures_lab::{ReductionDecision, ReductionDenial, ReductionReason};
+    let dir = tempdir().unwrap();
+    let mut ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+    let path = dir.path().join("limits.ndjson");
+    let mut limits = create_limits(&path, configuration()).unwrap();
+    let entry = gate_open(&mut limits, &mut ledger);
+    let at = entry.candidate.decision_ms + 3;
+    gate_mark(
+        &mut ledger,
+        entry.epoch,
+        at,
+        &entry.candidate.stop.to_string(),
+    );
+    limits.request_reduction(&ledger, at, None, None).unwrap();
+    let pin = limits.pin();
+    std::fs::rename(&path, dir.path().join("gone")).unwrap();
+    let result = reduce_at(&mut limits, &ledger, at + 1, entry.quantity);
+    assert_eq!(
+        result,
+        ReductionDecision::Waiting {
+            reason: ReductionDenial::StorageUnavailable,
+            reasons: vec![ReductionReason::Stop]
+        }
+    );
+    assert_eq!(limits.pin(), pin);
+    assert_eq!(ledger.view().open_quantity, entry.quantity);
+    let mut untracked =
+        create_limits(&dir.path().join("untracked.ndjson"), configuration()).unwrap();
+    assert!(matches!(
+        reduce_at(&mut untracked, &ledger, at + 1, entry.quantity),
+        ReductionDecision::Waiting {
+            reason: ReductionDenial::UntrackedLedger,
+            ..
+        }
+    ));
 }

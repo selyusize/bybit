@@ -218,15 +218,18 @@ pub fn assess_margin(request: crate::MarginRequest<'_>) -> Result<crate::MarginR
 
 pub struct TrendSession {
     state: crate::simulation::entity::trend::TrendState,
+    last_report: Option<crate::TrendReport>,
 }
 
 impl TrendSession {
     pub fn observe(&mut self, input: crate::TrendInput<'_>) -> Result<crate::TrendReport, Error> {
         use crate::simulation::command::observe_trend::{Command, Handler};
-        Handler.handle(Command {
+        let report = Handler.handle(Command {
             state: &mut self.state,
             input,
-        })
+        })?;
+        self.last_report = Some(report.clone());
+        Ok(report)
     }
 }
 
@@ -236,6 +239,7 @@ pub fn create_trend(
 ) -> Result<TrendSession, Error> {
     Ok(TrendSession {
         state: crate::simulation::entity::trend::TrendState::new(symbol, availability)?,
+        last_report: None,
     })
 }
 
@@ -519,6 +523,180 @@ impl LimitSession {
             reconciled: true,
             checked_ledger_pin: Some(ledger.pin()),
             position_event: Some(PositionGateEvent::FinalizeOpening(finalization)),
+        })
+    }
+
+    pub fn request_reduction(
+        &mut self,
+        ledger: &LedgerSession,
+        decision_ms: u64,
+        market: Option<crate::ExitValuationMarket<'_>>,
+        trend: Option<&TrendSession>,
+    ) -> Result<crate::ReductionDecision, Error> {
+        use crate::{
+            PositionGateEvent, PositionGatePhase, ReductionDecision, ReductionDenial,
+            simulation::{
+                entity::limits::{build_assessment, verified_open},
+                port::{ledger::Journal as LedgerJournal, limits::Journal as LimitsJournal},
+            },
+        };
+        let prior_reasons = self
+            .state()
+            .position_gate
+            .as_ref()
+            .and_then(|g| g.reduction.as_ref())
+            .map_or_else(Vec::new, |r| r.reasons.clone());
+        if self.failed || LimitsJournal::ensure_ready(&self.journal).is_err() {
+            self.requires_sync = true;
+            return Ok(ReductionDecision::Waiting {
+                reason: ReductionDenial::StorageUnavailable,
+                reasons: prior_reasons,
+            });
+        }
+        if ledger.failed
+            || LedgerJournal::ensure_ready(&ledger.journal).is_err()
+            || ledger.spec() != &self.spec().ledger
+            || ledger.ledger.last_available_ms() > decision_ms
+            || ledger
+                .ledger
+                .verify_prefix(&self.state().last_ledger_pin)
+                .is_err()
+        {
+            self.requires_sync = true;
+            return Ok(ReductionDecision::Waiting {
+                reason: ReductionDenial::UntrackedLedger,
+                reasons: prior_reasons,
+            });
+        }
+        let Some(gate) = &self.state().position_gate else {
+            return Ok(ReductionDecision::Waiting {
+                reason: if ledger.view().open_quantity.is_zero() && !ledger.view().opening {
+                    ReductionDenial::NoPosition
+                } else {
+                    ReductionDenial::UntrackedLedger
+                },
+                reasons: prior_reasons,
+            });
+        };
+
+        if !matches!(
+            gate.phase,
+            PositionGatePhase::Open | PositionGatePhase::ExitPending
+        ) {
+            return Ok(ReductionDecision::Waiting {
+                reason: if gate.phase == PositionGatePhase::EntryPending {
+                    ReductionDenial::Pending
+                } else if ledger.view().open_quantity.is_zero() && !ledger.view().opening {
+                    ReductionDenial::NoPosition
+                } else {
+                    ReductionDenial::UntrackedLedger
+                },
+                reasons: prior_reasons,
+            });
+        }
+        if self
+            .state()
+            .last_decision_ms
+            .is_some_and(|last| decision_ms < last)
+        {
+            return Ok(ReductionDecision::Waiting {
+                reason: ReductionDenial::AwaitFreshQuote,
+                reasons: prior_reasons,
+            });
+        }
+        if !verified_open(gate, &ledger.ledger, decision_ms) {
+            return Ok(ReductionDecision::Waiting {
+                reason: if gate.phase == PositionGatePhase::ExitPending {
+                    ReductionDenial::Pending
+                } else {
+                    ReductionDenial::UntrackedLedger
+                },
+                reasons: prior_reasons,
+            });
+        }
+        let (assessment, decision) = build_assessment(
+            self.spec(),
+            self.state(),
+            &ledger.ledger,
+            decision_ms,
+            market,
+            trend.and_then(|t| t.last_report.as_ref()),
+        )?;
+        if let Some(assessment) = assessment {
+            let outcome = self.apply_observation(crate::LimitObservation {
+                id: format!(
+                    "gate-reduce:{}:{}",
+                    gate.entry.candidate.signal_ms,
+                    self.pin().rows + 1
+                ),
+                decision_ms,
+                valuation: None,
+                reconciled: true,
+                checked_ledger_pin: Some(ledger.pin()),
+                position_event: Some(PositionGateEvent::AssessReduction(Box::new(assessment))),
+            })?;
+            if !matches!(outcome, crate::LimitOutcome::Applied { .. }) {
+                return Ok(ReductionDecision::Waiting {
+                    reason: ReductionDenial::JournalConflict,
+                    reasons: prior_reasons,
+                });
+            }
+        }
+        Ok(decision)
+    }
+
+    pub fn finalize_reduction(
+        &mut self,
+        ledger: &LedgerSession,
+        intent_id: &str,
+        decision_ms: u64,
+        fills_complete: bool,
+    ) -> Result<crate::LimitOutcome, Error> {
+        use crate::{
+            PositionGateEvent, PositionGatePhase,
+            simulation::{
+                entity::limits::reconcile_reduction,
+                port::{ledger::Journal as LedgerJournal, limits::Journal as LimitsJournal},
+            },
+        };
+        if !fills_complete
+            || self.failed
+            || ledger.failed
+            || LimitsJournal::ensure_ready(&self.journal).is_err()
+            || LedgerJournal::ensure_ready(&ledger.journal).is_err()
+            || ledger.spec() != &self.spec().ledger
+            || ledger.ledger.last_available_ms() > decision_ms
+            || ledger
+                .ledger
+                .verify_prefix(&self.state().last_ledger_pin)
+                .is_err()
+        {
+            self.requires_sync = true;
+            return Err(Error::InvalidPositionGate);
+        }
+        if let Some(entry) = self.entries().iter().rev().find(|e| {
+            e.row.observation.decision_ms == decision_ms
+            && e.row.observation.checked_ledger_pin.as_ref() == Some(&ledger.pin())
+            && matches!(&e.row.observation.position_event, Some(PositionGateEvent::FinalizeReduction(f)) if f.intent_id == intent_id)
+        }) {
+            return Ok(crate::LimitOutcome::Duplicate { ordinal: entry.row.ordinal });
+        }
+        let gate = self
+            .state()
+            .position_gate
+            .as_ref()
+            .ok_or(Error::InvalidPositionGate)?;
+        if gate.phase != PositionGatePhase::ExitPending {
+            return Err(Error::InvalidPositionGate);
+        }
+        let finalization = reconcile_reduction(gate, &ledger.ledger, intent_id, decision_ms)?;
+        self.apply_observation(crate::LimitObservation {
+            id: format!("gate-reduce-final:{}", intent_id),
+            decision_ms,
+            valuation: None,
+            reconciled: true,
+            checked_ledger_pin: Some(ledger.pin()),
+            position_event: Some(PositionGateEvent::FinalizeReduction(finalization)),
         })
     }
 

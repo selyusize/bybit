@@ -84,5 +84,7 @@ pub use simulation::entity::limits::{
     EntryDecision, EntryDenial, EntryIntent, ExitValuationEvidence, ExitValuationMarket,
     LedgerValuationEvidence, LimitEntry, LimitHalt, LimitObservation, LimitOutcome, LimitPin,
     LimitRow, LimitSpec, LimitState, LimitTechnical, LimitValuation, OpeningFinalization,
-    PeriodLimit, PositionGateEvent, PositionGatePhase, PositionGateState,
+    PeriodLimit, PositionGateEvent, PositionGatePhase, PositionGateState, ReductionAssessment,
+    ReductionChannel, ReductionDecision, ReductionDenial, ReductionFinalization, ReductionIntent,
+    ReductionMargin, ReductionMark, ReductionReason, ReductionState,
 };
