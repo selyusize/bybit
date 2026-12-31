@@ -80,12 +80,14 @@ mod tests {
             id: "breach".into(),
             decision_ms: 100,
             reconciled: true,
+            checked_ledger_pin: None,
             valuation: Some(LimitValuation {
                 equity: Decimal::from(95),
                 effective_at_ms: 100,
                 available_at_ms: 100,
                 receipt: "fixture".into(),
                 ledger_pin: ledger.pin(),
+                derived: None,
             }),
         };
         let before = book.state().clone();

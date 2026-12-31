@@ -1,4 +1,4 @@
-use crate::simulation::entity::ledger::{LedgerPin, LedgerSpec};
+use crate::simulation::entity::ledger::{LedgerPin, LedgerSpec, PositionSide};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +19,38 @@ pub struct LimitValuation {
     pub available_at_ms: u64,
     pub receipt: String,
     pub ledger_pin: LedgerPin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived: Option<LedgerValuationEvidence>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LedgerValuationEvidence {
+    pub wallet: Decimal,
+    pub free_balance: Decimal,
+    pub quantity: Decimal,
+    pub entry_notional: Decimal,
+    pub mark_equity: Option<Decimal>,
+    pub ledger_available_at_ms: u64,
+    pub exit: Option<ExitValuationEvidence>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExitValuationEvidence {
+    pub side: PositionSide,
+    pub price: Decimal,
+    pub depth: Decimal,
+    pub fee: Decimal,
+    pub fee_rate: Decimal,
+    pub fee_revision: u64,
+    pub fee_source: String,
+    pub adverse_fraction: Decimal,
+    pub spec_receipt: String,
+    pub spec_sha256: String,
+    pub book_sha256: String,
+    pub mark_effective_at_ms: u64,
+    pub mark_available_at_ms: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -28,6 +60,8 @@ pub struct LimitObservation {
     pub decision_ms: u64,
     pub valuation: Option<LimitValuation>,
     pub reconciled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_ledger_pin: Option<LedgerPin>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

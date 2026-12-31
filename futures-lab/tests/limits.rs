@@ -47,8 +47,10 @@ fn observation(
             available_at_ms: at,
             receipt: format!("synthetic-{id}"),
             ledger_pin: pin.clone(),
+            derived: None,
         }),
         reconciled,
+        checked_ledger_pin: None,
     }
 }
 
@@ -239,6 +241,7 @@ fn missing_stale_and_conflicting_evidence_does_not_authorize_new_risk() {
             decision_ms: START + 1,
             valuation: None,
             reconciled: true,
+            checked_ledger_pin: None,
         })
         .unwrap();
     assert_eq!(limits.state().current_equity, None);
@@ -547,4 +550,433 @@ fn virtual_ledger_exit_valuation_carries_fees_once_and_pin_progresses() {
     assert_eq!(limits.state().current_equity, Some(projected_equity));
     assert!(limits.state().day.loss_latched);
     assert!(!limits.financial_ready());
+}
+
+fn market_spec() -> futures_lab::InstrumentSpec {
+    futures_lab::InstrumentSpec {
+        symbol: "ETHUSDT".into(),
+        contract_type: "LinearPerpetual".into(),
+        status: "Trading".into(),
+        quote_coin: "USDT".into(),
+        settle_coin: "USDT".into(),
+        launch_time_ms: START - DAY,
+        delivery_time_ms: 0,
+        min_price: d("0.01"),
+        max_price: d("100000"),
+        tick_size: d("0.01"),
+        min_qty: d("0.1"),
+        qty_step: d("0.1"),
+        min_notional: d("1"),
+        max_market_qty: d("100"),
+        min_leverage: d("1"),
+        max_leverage: d("50"),
+        leverage_step: d("0.01"),
+        funding_interval_minutes: 480,
+        upper_funding_rate: d("0.001"),
+        lower_funding_rate: d("-0.001"),
+    }
+}
+
+fn market_terms() -> futures_lab::TradingTerms {
+    use futures_lab::{EvidenceKind, FeeRates, TermVersion, TradingTerms};
+    let mut terms = TradingTerms::new("ETHUSDT").unwrap();
+    terms
+        .append_fee(TermVersion {
+            revision: 1,
+            effective_from_ms: START,
+            effective_until_ms: START + DAY,
+            available_at_ms: START,
+            source_ref: "fee-fixture".into(),
+            evidence: EvidenceKind::Scenario,
+            value: FeeRates {
+                maker_rate: Decimal::ZERO,
+                taker_rate: d("0.00055"),
+            },
+        })
+        .unwrap();
+    terms
+}
+
+fn opened(ledger: &mut futures_lab::LedgerSession, side: futures_lab::PositionSide) {
+    use futures_lab::LedgerEvent;
+    ledger
+        .apply(LedgerEvent::OpenFill {
+            position_epoch: 1,
+            intent_id: "open".into(),
+            fill_id: "open-fill".into(),
+            side,
+            quantity: d("1"),
+            price: d("10"),
+            fee_rate: d("0.00055"),
+            collateral: d("10"),
+            close_reserve: d("0.01"),
+            effective_at_ms: START + 1,
+            available_at_ms: START + 1,
+        })
+        .unwrap();
+    ledger
+        .apply(LedgerEvent::FinishOpening {
+            position_epoch: 1,
+            intent_id: "open".into(),
+            available_at_ms: START + 2,
+        })
+        .unwrap();
+    ledger
+        .apply(LedgerEvent::Mark {
+            position_epoch: 1,
+            mark_id: "mark".into(),
+            price: d("9"),
+            effective_at_ms: START + 3,
+            available_at_ms: START + 3,
+        })
+        .unwrap();
+}
+
+#[test]
+fn verified_ledger_valuation_uses_current_depth_and_fee_once() {
+    use futures_lab::{BookEvidence, BookLevel, ExitValuationMarket, PositionSide, Stamp};
+    for (side, expected, exit) in [
+        (PositionSide::Long, "98.9795555", "8.99"),
+        (PositionSide::Short, "100.969539", "9.02"),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+        let path = dir.path().join("limits.ndjson");
+        let mut limits = create_limits(&path, configuration()).unwrap();
+        limits
+            .observe_ledger(&ledger, "first", START, true, None)
+            .unwrap();
+        assert!(limits.verified_financial_ready_at(&ledger, START));
+        assert!(!limits.verified_financial_ready_at(&ledger, START + 1));
+        opened(&mut ledger, side);
+        assert!(!limits.verified_financial_ready_at(&ledger, START));
+        let market_spec = market_spec();
+        let terms = market_terms();
+        let stamp = Stamp {
+            effective_at_ms: START,
+            available_at_ms: START,
+            raw_sha256: "a".repeat(64),
+            receipt: "spec".into(),
+        };
+        let bids = [BookLevel {
+            price: d("9"),
+            quantity: d("1"),
+        }];
+        let asks = [BookLevel {
+            price: d("9.01"),
+            quantity: d("1"),
+        }];
+        let market = ExitValuationMarket {
+            spec: &market_spec,
+            stamp: &stamp,
+            terms: &terms,
+            book: BookEvidence {
+                symbol: "ETHUSDT",
+                effective_at_ms: START + 3,
+                available_at_ms: START + 3,
+                receipt: "book",
+                bids: &bids,
+                asks: &asks,
+            },
+            profile: futures_lab::CostProfile::Baseline,
+        };
+        limits
+            .observe_ledger(&ledger, "open", START + 3, true, Some(market))
+            .unwrap();
+        assert_eq!(limits.state().current_equity, Some(d(expected)));
+        let v = limits.state().last_valuation.as_ref().unwrap();
+        assert_eq!(
+            v.derived.as_ref().unwrap().exit.as_ref().unwrap().price,
+            d(exit)
+        );
+        assert_eq!(
+            v.derived.as_ref().unwrap().mark_equity,
+            ledger.view().mark_equity
+        );
+        assert_eq!(v.ledger_pin, ledger.pin());
+        assert_eq!(limits.entries()[0].row.version, 2);
+        let pin = limits.pin();
+        drop(limits);
+        let mut limits = open_limits(&path, &pin).unwrap();
+        assert!(!limits.verified_financial_ready_at(&ledger, START + 3));
+        limits
+            .observe_ledger(&ledger, "resync", START + 4, true, Some(market))
+            .unwrap();
+        assert_eq!(limits.state().current_equity, Some(d(expected)));
+        let shallow = [BookLevel {
+            price: d("9"),
+            quantity: d("0.1"),
+        }];
+        let shallow_asks = [BookLevel {
+            price: d("9.01"),
+            quantity: d("0.1"),
+        }];
+        let shallow_market = ExitValuationMarket {
+            book: BookEvidence {
+                bids: &shallow,
+                asks: &shallow_asks,
+                ..market.book
+            },
+            ..market
+        };
+        limits
+            .observe_ledger(&ledger, "shallow", START + 5, true, Some(shallow_market))
+            .unwrap();
+        assert_eq!(limits.state().current_equity, None);
+        assert!(!limits.verified_financial_ready_at(&ledger, START + 5));
+        limits
+            .observe_ledger(&ledger, "stale", START + 504, true, Some(market))
+            .unwrap();
+        assert_eq!(limits.state().current_equity, None);
+    }
+}
+
+#[test]
+fn verified_ledger_valuation_cannot_accept_a_fork_or_future_or_detached_file() {
+    use futures_lab::{Error, PositionSide};
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("ledger.ndjson");
+    let mut ledger = create_ledger(&file, spec()).unwrap();
+    let mut limits = create_limits(&dir.path().join("limits.ndjson"), configuration()).unwrap();
+    limits
+        .observe_ledger(&ledger, "first", START, true, None)
+        .unwrap();
+    let mut different_spec = spec();
+    different_spec.run_id = "other".into();
+    let other = create_ledger(&dir.path().join("other.ndjson"), different_spec).unwrap();
+    assert!(matches!(
+        limits.observe_ledger(&other, "other", START + 1, true, None),
+        Err(Error::LimitsIntegrity)
+    ));
+    assert!(!limits.verified_financial_ready_at(&ledger, START));
+    opened(&mut ledger, PositionSide::Long);
+    limits
+        .observe_ledger(&ledger, "future", START + 2, true, None)
+        .unwrap();
+    assert_eq!(limits.state().current_equity, None);
+    std::fs::rename(&file, dir.path().join("detached")).unwrap();
+    assert!(matches!(
+        limits.observe_ledger(&ledger, "gone", START + 4, true, None),
+        Err(Error::LimitsIntegrity)
+    ));
+    assert!(!limits.verified_financial_ready_at(&ledger, START + 4));
+}
+
+#[test]
+fn legacy_prefix_remains_byte_compatible_but_cannot_authorize_verified_risk() {
+    use futures_lab::{Error, LimitPin};
+    let dir = tempdir().unwrap();
+    let ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+    let path = dir.path().join("limits.ndjson");
+    let bytes = include_bytes!("fixtures/limits-v1.ndjson");
+    std::fs::write(&path, bytes).unwrap();
+    let legacy = LimitPin {
+        rows: 1,
+        journal_sha256: "c6bfd994cd26032123b6d3feb3498374afa9e18e87836376d698982a38229831".into(),
+    };
+    let mut limits = open_limits(&path, &legacy).unwrap();
+    assert_eq!(limits.pin(), legacy);
+    limits
+        .observe_ledger(&ledger, "derived", START + 1, true, None)
+        .unwrap();
+    assert!(std::fs::read(&path).unwrap().starts_with(bytes));
+    assert_eq!(limits.entries()[0].row.version, 1);
+    assert_eq!(limits.entries()[1].row.version, 2);
+    assert_eq!(limits.state().high_water, d("100"));
+    assert!(!limits.verified_financial_ready_at(&ledger, START + 1));
+    let forged = limits.entries()[1].row.observation.clone();
+    assert!(matches!(limits.apply(forged), Err(Error::InvalidLimits)));
+    let pin = limits.pin();
+    drop(limits);
+    let reopened = open_limits(&path, &legacy).unwrap();
+    assert_eq!(reopened.pin(), pin);
+}
+
+#[test]
+fn a_missing_valuation_still_pins_the_visible_ledger_prefix() {
+    use futures_lab::{Error, PositionSide};
+    let dir = tempdir().unwrap();
+    let mut ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+    let mut fork = create_ledger(&dir.path().join("fork.ndjson"), spec()).unwrap();
+    let path = dir.path().join("limits.ndjson");
+    let mut limits = create_limits(&path, configuration()).unwrap();
+    limits
+        .observe_ledger(&ledger, "first", START, true, None)
+        .unwrap();
+    opened(&mut ledger, PositionSide::Long);
+    opened(&mut fork, PositionSide::Short);
+    limits
+        .observe_ledger(&ledger, "missing", START + 3, true, None)
+        .unwrap();
+    assert_eq!(limits.state().last_ledger_pin, ledger.pin());
+    assert_eq!(limits.state().current_equity, None);
+    let pin = limits.pin();
+    drop(limits);
+    let mut limits = open_limits(&path, &pin).unwrap();
+    assert!(matches!(
+        limits.observe_ledger(&fork, "fork", START + 4, true, None),
+        Err(Error::LimitsIntegrity)
+    ));
+    assert_eq!(limits.pin(), pin);
+    assert!(!limits.verified_financial_ready_at(&ledger, START + 4));
+}
+
+#[test]
+fn only_fresh_reconciled_derived_observation_is_ready_even_for_flat_ledger() {
+    let dir = tempdir().unwrap();
+    let ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+    let mut limits = create_limits(&dir.path().join("limits.ndjson"), configuration()).unwrap();
+    limits
+        .observe_ledger(&ledger, "first", START, true, None)
+        .unwrap();
+    assert!(limits.verified_financial_ready_at(&ledger, START));
+    limits
+        .observe_ledger(&ledger, "not-reconciled", START + 1, false, None)
+        .unwrap();
+    assert!(!limits.verified_financial_ready_at(&ledger, START + 1));
+    limits
+        .observe_ledger(&ledger, "reconciled", START + 2, true, None)
+        .unwrap();
+    assert!(limits.verified_financial_ready_at(&ledger, START + 2));
+    limits
+        .apply(observation("raw", START + 3, "100", &ledger.pin(), true))
+        .unwrap();
+    limits
+        .observe_ledger(&ledger, "reconciled-after-raw", START + 4, true, None)
+        .unwrap();
+    assert!(!limits.verified_financial_ready_at(&ledger, START + 4));
+}
+
+#[test]
+fn verified_valuation_after_funding_and_partial_close_matches_final_virtual_wallet() {
+    use futures_lab::{
+        BookEvidence, BookLevel, CostProfile, ExitValuationMarket, FundingMark, LedgerEvent,
+        PositionSide, SettledFunding, Stamp, TradingTerms,
+    };
+    let dir = tempdir().unwrap();
+    let mut ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+    let mut limits = create_limits(&dir.path().join("limits.ndjson"), configuration()).unwrap();
+    limits
+        .observe_ledger(&ledger, "first", START, true, None)
+        .unwrap();
+    opened(&mut ledger, PositionSide::Long);
+    let at = START + 10_000;
+    ledger
+        .apply(LedgerEvent::SettleFunding {
+            position_epoch: 1,
+            symbol: "ETHUSDT".into(),
+            settled: SettledFunding {
+                settlement_ms: at,
+                settled_rate: d("0.001"),
+                available_at_ms: at + 1,
+                receipt: "funding-fixture".into(),
+            },
+            mark: FundingMark {
+                price: d("9"),
+                effective_at_ms: at,
+                available_at_ms: at + 1,
+                source_ref: "funding-mark".into(),
+            },
+            fills_complete_through_ms: at + 5000,
+            available_at_ms: at + 5001,
+        })
+        .unwrap();
+    ledger
+        .apply(LedgerEvent::CloseFill {
+            position_epoch: 1,
+            intent_id: "partial".into(),
+            fill_id: "fill-partial".into(),
+            quantity: d("0.4"),
+            price: d("9.5"),
+            fee_rate: d("0.00055"),
+            effective_at_ms: at + 5002,
+            available_at_ms: at + 5002,
+        })
+        .unwrap();
+    assert_eq!(ledger.view().funding_net, d("-0.009"));
+    assert_eq!(ledger.view().wallet_balance, d("99.78341"));
+    assert_eq!(ledger.view().open_entry_notional, d("6"));
+    assert_eq!(ledger.view().open_quantity, d("0.6"));
+    let market_spec = market_spec();
+    let terms = market_terms();
+    let missing_terms = TradingTerms::new("ETHUSDT").unwrap();
+    let now = at + 5003;
+    let stamp = Stamp {
+        effective_at_ms: now,
+        available_at_ms: now,
+        raw_sha256: "b".repeat(64),
+        receipt: "spec".into(),
+    };
+    let bids = [BookLevel {
+        price: d("9"),
+        quantity: d("0.6"),
+    }];
+    let asks = [BookLevel {
+        price: d("9.01"),
+        quantity: d("1"),
+    }];
+    let market = ExitValuationMarket {
+        spec: &market_spec,
+        stamp: &stamp,
+        terms: &terms,
+        book: BookEvidence {
+            symbol: "ETHUSDT",
+            effective_at_ms: now,
+            available_at_ms: now,
+            receipt: "post-partial",
+            bids: &bids,
+            asks: &asks,
+        },
+        profile: CostProfile::Baseline,
+    };
+    limits
+        .observe_ledger(&ledger, "no-mark", now, true, Some(market))
+        .unwrap();
+    assert_eq!(limits.state().current_equity, None);
+    ledger
+        .apply(LedgerEvent::Mark {
+            position_epoch: 1,
+            mark_id: "after-partial".into(),
+            price: d("9"),
+            effective_at_ms: now,
+            available_at_ms: now,
+        })
+        .unwrap();
+    limits
+        .observe_ledger(
+            &ledger,
+            "no-fee",
+            now,
+            true,
+            Some(ExitValuationMarket {
+                terms: &missing_terms,
+                ..market
+            }),
+        )
+        .unwrap();
+    assert_eq!(limits.state().current_equity, None);
+    limits
+        .observe_ledger(&ledger, "priced", now, true, Some(market))
+        .unwrap();
+    let expected = d("99.1744433");
+    assert_eq!(limits.state().current_equity, Some(expected));
+    assert!(limits.verified_financial_ready_at(&ledger, now));
+    ledger
+        .apply(LedgerEvent::CloseFill {
+            position_epoch: 1,
+            intent_id: "final".into(),
+            fill_id: "fill-final".into(),
+            quantity: d("0.6"),
+            price: d("8.99"),
+            fee_rate: d("0.00055"),
+            effective_at_ms: now + 1,
+            available_at_ms: now + 1,
+        })
+        .unwrap();
+    assert!(!limits.verified_financial_ready_at(&ledger, now));
+    limits
+        .observe_ledger(&ledger, "flat", now + 1, true, None)
+        .unwrap();
+    assert_eq!(ledger.view().wallet_balance, expected);
+    assert_eq!(limits.state().current_equity, Some(expected));
 }

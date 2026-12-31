@@ -14,7 +14,8 @@ use std::collections::BTreeMap;
 const DAY: u64 = 86_400_000;
 const WEEK: u64 = 7 * DAY;
 const MAX_ENTRIES: usize = 16_384;
-const VERSION: u8 = 1;
+const LEGACY_VERSION: u8 = 1;
+const DERIVED_VERSION: u8 = 2;
 
 pub(crate) enum Prepared {
     Duplicate(u64),
@@ -121,6 +122,33 @@ fn advance(
     state.last_decision_ms = Some(now);
     roll_period(&mut state.day, now / DAY * DAY);
     roll_period(&mut state.week, week_start(spec.week_anchor_ms, now));
+    if let Some(pin) = &observation.checked_ledger_pin {
+        if pin.journal_sha256.len() != 64
+            || !pin.journal_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            || observation
+                .valuation
+                .as_ref()
+                .is_some_and(|v| &v.ledger_pin != pin || v.derived.is_none())
+        {
+            return Err(Error::LimitsIntegrity);
+        }
+        if pin.rows < state.last_ledger_pin.rows {
+            unknown(state, LimitTechnical::LedgerRegression);
+            return Ok(());
+        }
+        if pin.rows == state.last_ledger_pin.rows && pin != &state.last_ledger_pin {
+            latch(state, LimitHalt::LedgerConflict);
+            unknown(state, LimitTechnical::InvalidValuation);
+            return Ok(());
+        }
+        state.last_ledger_pin = pin.clone();
+    } else if observation
+        .valuation
+        .as_ref()
+        .is_some_and(|v| v.derived.is_some())
+    {
+        return Err(Error::LimitsIntegrity);
+    }
     let Some(value) = &observation.valuation else {
         unknown(state, LimitTechnical::MissingValuation);
         return Ok(());
@@ -159,6 +187,9 @@ fn advance(
         latch(state, LimitHalt::LedgerConflict);
         unknown(state, LimitTechnical::InvalidValuation);
         return Ok(());
+    }
+    if value.derived.is_some() && !super::valuation::consistent(value)? {
+        return Err(Error::LimitsIntegrity);
     }
     if value.equity <= Decimal::ZERO {
         latch(state, LimitHalt::CapitalExhausted);
@@ -289,15 +320,33 @@ impl LimitBook {
         } else {
             advance(&self.spec, &mut state, &observation)?;
         }
+        let version = if observation.checked_ledger_pin.is_some()
+            || observation
+                .valuation
+                .as_ref()
+                .is_some_and(|v| v.derived.is_some())
+            || self
+                .entries
+                .last()
+                .is_some_and(|e| e.row.version == DERIVED_VERSION)
+        {
+            DERIVED_VERSION
+        } else {
+            LEGACY_VERSION
+        };
         let row = LimitRow {
-            version: VERSION,
+            version,
             ordinal: self.entries.len() as u64 + 1,
             observation,
             conflict,
             state,
         };
         let chain_sha256 = hash(
-            b"F1-limits-v1-row\0",
+            if version == LEGACY_VERSION {
+                b"F1-limits-v1-row\0"
+            } else {
+                b"F1-limits-v2-row\0"
+            },
             self.pin().journal_sha256.as_bytes(),
             &row,
         )?;

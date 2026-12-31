@@ -318,7 +318,86 @@ impl LimitSession {
         self.failed
     }
 
+    pub fn verified_financial_ready_at(&self, ledger: &LedgerSession, decision_ms: u64) -> bool {
+        use crate::simulation::port::ledger::Journal;
+        self.financial_ready()
+            && !ledger.failed
+            && ledger.journal.ensure_ready().is_ok()
+            && ledger.spec() == &self.spec().ledger
+            && ledger.pin() == self.state().last_ledger_pin
+            && self.state().last_decision_ms == Some(decision_ms)
+            && self.entries().last().is_some_and(|e| {
+                e.row.observation.reconciled
+                    && e.row.observation.checked_ledger_pin.as_ref() == Some(&ledger.pin())
+            })
+            && self
+                .state()
+                .last_valuation
+                .as_ref()
+                .is_some_and(|v| v.derived.is_some())
+            && self.entries().iter().all(|e| {
+                e.row
+                    .observation
+                    .valuation
+                    .as_ref()
+                    .is_none_or(|v| v.derived.is_some())
+            })
+    }
+
+    pub fn observe_ledger(
+        &mut self,
+        ledger: &LedgerSession,
+        id: &str,
+        decision_ms: u64,
+        reconciled: bool,
+        market: Option<crate::ExitValuationMarket<'_>>,
+    ) -> Result<crate::LimitOutcome, Error> {
+        use crate::simulation::{entity::limits::derive, port::ledger::Journal};
+        if ledger.failed
+            || ledger.journal.ensure_ready().is_err()
+            || ledger.spec() != &self.spec().ledger
+            || ledger
+                .ledger
+                .verify_prefix(&self.state().last_ledger_pin)
+                .is_err()
+        {
+            self.requires_sync = true;
+            return Err(Error::LimitsIntegrity);
+        }
+        let valuation = match derive(self.spec(), &ledger.ledger, decision_ms, market) {
+            Ok(value) => value,
+            Err(error) => {
+                self.requires_sync = true;
+                return Err(error);
+            }
+        };
+        self.apply_observation(crate::LimitObservation {
+            id: id.into(),
+            decision_ms,
+            valuation,
+            reconciled,
+            checked_ledger_pin: (ledger.ledger.last_available_ms() <= decision_ms)
+                .then(|| ledger.pin()),
+        })
+    }
+
     pub fn apply(
+        &mut self,
+        observation: crate::LimitObservation,
+    ) -> Result<crate::LimitOutcome, Error> {
+        if observation.checked_ledger_pin.is_some()
+            || observation
+                .valuation
+                .as_ref()
+                .is_some_and(|v| v.derived.is_some())
+        {
+            self.requires_sync = true;
+            return Err(Error::InvalidLimits);
+        }
+        self.apply_observation(observation)
+    }
+
+    fn apply_observation(
         &mut self,
         observation: crate::LimitObservation,
     ) -> Result<crate::LimitOutcome, Error> {

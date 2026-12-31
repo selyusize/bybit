@@ -20,7 +20,7 @@ pub(crate) fn sub(a: Decimal, b: Decimal) -> Result<Decimal, Error> {
     add(a, -b)
 }
 
-pub(super) fn valid_levels(levels: &[BookLevel], spec: &InstrumentSpec, buy: bool) -> bool {
+pub(crate) fn valid_levels(levels: &[BookLevel], spec: &InstrumentSpec, buy: bool) -> bool {
     !levels.is_empty()
         && levels.len() <= 50
         && levels.iter().all(|l| {
@@ -39,13 +39,13 @@ pub(super) fn valid_levels(levels: &[BookLevel], spec: &InstrumentSpec, buy: boo
         })
 }
 
-pub(super) struct Depth {
+pub(crate) struct Depth {
     pub available: Decimal,
     pub price: Option<Decimal>,
     pub minimum_price: Option<Decimal>,
 }
 
-pub(super) struct DepthInput<'a> {
+pub(crate) struct DepthInput<'a> {
     pub levels: &'a [BookLevel],
     pub buy: bool,
     pub quantity: Decimal,
@@ -56,7 +56,7 @@ pub(super) struct DepthInput<'a> {
     pub spec: &'a InstrumentSpec,
 }
 
-pub(super) fn depth(input: DepthInput<'_>) -> Result<Depth, Error> {
+pub(crate) fn depth(input: DepthInput<'_>) -> Result<Depth, Error> {
     let adverse = if input.buy {
         add(Decimal::ONE, input.extra)?
     } else {

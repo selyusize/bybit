@@ -190,6 +190,10 @@ impl Ledger {
     pub(crate) fn entries(&self) -> &[LedgerEntry] {
         &self.entries
     }
+    pub(crate) fn last_available_ms(&self) -> u64 {
+        self.state.last_available_ms
+    }
+
     pub(crate) fn pin(&self) -> LedgerPin {
         LedgerPin {
             rows: self.entries.len() as u64,

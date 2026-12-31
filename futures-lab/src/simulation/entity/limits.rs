@@ -1,9 +1,14 @@
 #[allow(clippy::module_inception)]
 mod limits;
 mod model;
+mod valuation;
+
+pub use valuation::ExitValuationMarket;
+pub(crate) use valuation::derive;
 
 pub(crate) use limits::{LimitBook, Prepared};
 pub use model::{
-    LimitEntry, LimitHalt, LimitObservation, LimitOutcome, LimitPin, LimitRow, LimitSpec,
-    LimitState, LimitTechnical, LimitValuation, PeriodLimit,
+    ExitValuationEvidence, LedgerValuationEvidence, LimitEntry, LimitHalt, LimitObservation,
+    LimitOutcome, LimitPin, LimitRow, LimitSpec, LimitState, LimitTechnical, LimitValuation,
+    PeriodLimit,
 };
