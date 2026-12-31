@@ -271,3 +271,8 @@ pub fn create_protection(
         )?,
     })
 }
+
+pub fn assess_lot_cost(input: crate::LotCostRequest<'_>) -> Result<crate::LotCostReport, Error> {
+    use crate::simulation::command::assess_lot_cost::{Command, Handler};
+    Handler.handle(Command { input })
+}

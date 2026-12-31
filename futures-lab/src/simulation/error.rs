@@ -112,4 +112,10 @@ pub enum Error {
     TrendClock,
     #[error("Недостоверный вход или переход виртуальной защиты F1")]
     InvalidProtection,
+    #[error("Недостоверные входы модели стоимости виртуального лота")]
+    InvalidLotCost,
+    #[error("Нет согласованных на момент решения комиссий или расписания funding")]
+    LotCostTerms,
+    #[error("Нет полного доступного тридцатидневного ряда ставок funding")]
+    LotCostHistory,
 }

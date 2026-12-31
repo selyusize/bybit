@@ -20,3 +20,5 @@ pub(crate) mod assess_margin;
 pub(crate) mod observe_trend;
 
 pub(crate) mod observe_protection;
+
+pub(crate) mod assess_lot_cost;

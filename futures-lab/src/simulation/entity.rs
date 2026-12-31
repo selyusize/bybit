@@ -22,3 +22,5 @@ pub(crate) mod trend;
 pub(crate) mod protection;
 
 pub(crate) mod decimal_grid;
+
+pub(crate) mod lot_cost;

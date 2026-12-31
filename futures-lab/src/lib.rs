@@ -66,3 +66,9 @@ pub use simulation::entity::protection::{
     ExitReason, PriceEvidence, ProtectionAction, ProtectionEvent, ProtectionObservation,
     ProtectionPhase, ProtectionReport, ProtectionSkip, Reconciliation, ReconciliationKind,
 };
+
+pub use bootstrap::assess_lot_cost;
+pub use simulation::entity::lot_cost::{
+    BookEvidence, BookLevel, CostProfile, CostReason, FundingBasis, FundingBasisKind,
+    LotCostReport, LotCostRequest,
+};
