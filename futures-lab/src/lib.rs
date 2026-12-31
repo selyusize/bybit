@@ -10,3 +10,6 @@ pub use bootstrap::read_market;
 pub use simulation::entity::market_snapshot::{
     InstrumentSpec, MarketSnapshot, RiskTier, Stamp, Ticker,
 };
+
+pub use bootstrap::{CliReport, run_cli};
+pub use simulation::command::calculate_sizing::SizingReport;

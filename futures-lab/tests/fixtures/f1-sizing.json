@@ -1,0 +1,15 @@
+{
+  "capitals_rub": ["1000", "10000", "30000"],
+  "rates_rub_per_usdt": ["80", "100", "120"],
+  "conversion": {"fixed_fee_rub":"0","variable_fee_fraction":"0"},
+  "loss": {
+    "stop_fraction":"0.01",
+    "round_trip_fee_fraction":"0.0011",
+    "other_cost_fraction":"0.0005",
+    "funding_reserve_fraction":"0.0001"
+  },
+  "instruments": [
+    {"symbol":"BTCUSDT","mark_price":"51246.30","min_qty":"0.001","qty_step":"0.001","min_notional":"5","max_market_qty":"100"},
+    {"symbol":"ETHUSDT","mark_price":"1642.69","min_qty":"0.01","qty_step":"0.01","min_notional":"5","max_market_qty":"100"}
+  ]
+}

@@ -34,3 +34,30 @@ pub async fn read_market(
         .handle(Command { symbol, max_age_ms })
         .await
 }
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub enum CliReport {
+    Goal(Report),
+    Sizing(crate::SizingReport),
+}
+
+pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> Result<CliReport, Error> {
+    use crate::{
+        cli::action::sizing,
+        infrastructure::sizing_scenario_file,
+        simulation::{command::calculate_sizing, query::read_sizing_scenario},
+    };
+    let mut args = args.into_iter();
+    match (args.next(), args.next(), args.next()) {
+        (Some(mode), Some(path), None) if mode == "goal" => run([mode, path]).map(CliReport::Goal),
+        (Some(mode), Some(path), None) if mode == "sizing" => {
+            let action = sizing::Action::new(
+                read_sizing_scenario::Fetcher::new(Box::new(sizing_scenario_file::FileSource)),
+                calculate_sizing::Handler,
+            );
+            action.handle(PathBuf::from(path)).map(CliReport::Sizing)
+        }
+        _ => Err(Error::Usage),
+    }
+}

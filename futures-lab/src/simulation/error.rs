@@ -1,6 +1,6 @@
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("Использование: futures-lab goal SCENARIO_JSON; остальные режимы недоступны")]
+    #[error("Использование: futures-lab goal|sizing SCENARIO_JSON; остальные режимы недоступны")]
     Usage,
     #[error("Не удалось прочитать файл сценария")]
     ReadScenario,
@@ -40,4 +40,6 @@ pub enum Error {
     MarketDecode,
     #[error("Публичный снимок неполон")]
     IncompleteMarket,
+    #[error("Некорректный сценарий первичного расчёта количества")]
+    InvalidSizingScenario,
 }
