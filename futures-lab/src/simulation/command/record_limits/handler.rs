@@ -81,6 +81,7 @@ mod tests {
             decision_ms: 100,
             reconciled: true,
             checked_ledger_pin: None,
+            position_event: None,
             valuation: Some(LimitValuation {
                 equity: Decimal::from(95),
                 effective_at_ms: 100,

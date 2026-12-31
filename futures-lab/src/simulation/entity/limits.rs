@@ -1,8 +1,14 @@
+mod gate;
 #[allow(clippy::module_inception)]
 mod limits;
 mod model;
 mod valuation;
 
+pub use gate::{
+    EntryDecision, EntryDenial, EntryIntent, OpeningFinalization, PositionGateEvent,
+    PositionGatePhase, PositionGateState,
+};
+pub(crate) use gate::{advance_gate, entry_denial, make_intent, reconcile_opening};
 pub use valuation::ExitValuationMarket;
 pub(crate) use valuation::derive;
 

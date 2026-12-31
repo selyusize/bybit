@@ -16,6 +16,7 @@ const WEEK: u64 = 7 * DAY;
 const MAX_ENTRIES: usize = 16_384;
 const LEGACY_VERSION: u8 = 1;
 const DERIVED_VERSION: u8 = 2;
+const GATE_VERSION: u8 = 3;
 
 pub(crate) enum Prepared {
     Duplicate(u64),
@@ -247,6 +248,7 @@ impl LimitBook {
             last_decision_ms: None,
             last_valuation: None,
             last_ledger_pin: ledger.pin(),
+            position_gate: None,
         };
         Ok(Self {
             spec,
@@ -317,10 +319,19 @@ impl LimitBook {
         let mut state = self.state.clone();
         if conflict {
             latch(&mut state, LimitHalt::ObservationConflict);
+        } else if observation.position_event.is_some() {
+            super::advance_gate(&self.spec, &mut state, &observation, &self.entries)?;
         } else {
             advance(&self.spec, &mut state, &observation)?;
         }
-        let version = if observation.checked_ledger_pin.is_some()
+        let version = if observation.position_event.is_some()
+            || self
+                .entries
+                .last()
+                .is_some_and(|e| e.row.version == GATE_VERSION)
+        {
+            GATE_VERSION
+        } else if observation.checked_ledger_pin.is_some()
             || observation
                 .valuation
                 .as_ref()
@@ -342,10 +353,10 @@ impl LimitBook {
             state,
         };
         let chain_sha256 = hash(
-            if version == LEGACY_VERSION {
-                b"F1-limits-v1-row\0"
-            } else {
-                b"F1-limits-v2-row\0"
+            match version {
+                LEGACY_VERSION => b"F1-limits-v1-row\0",
+                DERIVED_VERSION => b"F1-limits-v2-row\0",
+                _ => b"F1-limits-v3-row\0",
             },
             self.pin().journal_sha256.as_bytes(),
             &row,

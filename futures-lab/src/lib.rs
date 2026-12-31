@@ -63,8 +63,9 @@ pub use simulation::entity::trend::{
 
 pub use bootstrap::{ProtectionSession, create_protection};
 pub use simulation::entity::protection::{
-    ExitReason, PriceEvidence, ProtectionAction, ProtectionEvent, ProtectionObservation,
-    ProtectionPhase, ProtectionReport, ProtectionSkip, Reconciliation, ReconciliationKind,
+    ExitReason, FrozenCandidate, PriceEvidence, ProtectionAction, ProtectionEvent,
+    ProtectionObservation, ProtectionPhase, ProtectionReport, ProtectionSkip, Reconciliation,
+    ReconciliationKind,
 };
 
 pub use bootstrap::assess_lot_cost;
@@ -80,7 +81,8 @@ pub use simulation::entity::f1_size::{
 
 pub use bootstrap::{LimitSession, create_limits, open_limits};
 pub use simulation::entity::limits::{
-    ExitValuationEvidence, ExitValuationMarket, LedgerValuationEvidence, LimitEntry, LimitHalt,
-    LimitObservation, LimitOutcome, LimitPin, LimitRow, LimitSpec, LimitState, LimitTechnical,
-    LimitValuation, PeriodLimit,
+    EntryDecision, EntryDenial, EntryIntent, ExitValuationEvidence, ExitValuationMarket,
+    LedgerValuationEvidence, LimitEntry, LimitHalt, LimitObservation, LimitOutcome, LimitPin,
+    LimitRow, LimitSpec, LimitState, LimitTechnical, LimitValuation, OpeningFinalization,
+    PeriodLimit, PositionGateEvent, PositionGatePhase, PositionGateState,
 };

@@ -51,6 +51,7 @@ fn observation(
         }),
         reconciled,
         checked_ledger_pin: None,
+        position_event: None,
     }
 }
 
@@ -242,6 +243,7 @@ fn missing_stale_and_conflicting_evidence_does_not_authorize_new_risk() {
             valuation: None,
             reconciled: true,
             checked_ledger_pin: None,
+            position_event: None,
         })
         .unwrap();
     assert_eq!(limits.state().current_equity, None);
@@ -979,4 +981,646 @@ fn verified_valuation_after_funding_and_partial_close_matches_final_virtual_wall
         .unwrap();
     assert_eq!(ledger.view().wallet_balance, expected);
     assert_eq!(limits.state().current_equity, Some(expected));
+}
+
+fn gate_candidate(
+    signal: u64,
+) -> (
+    futures_lab::ProtectionSession,
+    futures_lab::ProtectionReport,
+) {
+    gate_candidate_with(signal, None)
+}
+
+fn gate_candidate_with(
+    signal: u64,
+    prior: Option<futures_lab::ProtectionSession>,
+) -> (
+    futures_lab::ProtectionSession,
+    futures_lab::ProtectionReport,
+) {
+    use futures_lab::{
+        Candle, CandleInterval, CandleKind, CandleValues, DatasetAvailability, PriceEvidence,
+        ProtectionAction, ProtectionEvent, ProtectionObservation, TrendExposure, TrendInput,
+        create_protection, create_trend,
+    };
+    const HOUR: u64 = 3_600_000;
+    let mut trend = create_trend("ETHUSDT", DatasetAvailability::SyntheticFixture).unwrap();
+    let mut last = None;
+    for i in 0..21 {
+        let start_ms = signal - (21 - i) * HOUR;
+        let (high, low, close) = if i == 20 {
+            ("10.1", "9.95", "10.1")
+        } else {
+            ("10", "9.9", "9.95")
+        };
+        let candle = Candle {
+            start_ms,
+            effective_at_ms: start_ms + HOUR,
+            available_at_ms: start_ms + HOUR + 100,
+            values: CandleValues {
+                open: d(close),
+                high: d(high),
+                low: d(low),
+                close: d(close),
+                volume_base: Some(d("1")),
+                turnover_quote: Some(d("10")),
+            },
+            receipt: format!("bar-{start_ms}"),
+        };
+        last = Some(
+            trend
+                .observe(TrendInput {
+                    symbol: "ETHUSDT",
+                    kind: CandleKind::Contract,
+                    interval: CandleInterval::Hour,
+                    finalized: true,
+                    candle: &candle,
+                    decision_at_ms: candle.available_at_ms,
+                    exposure: TrendExposure::Flat,
+                })
+                .unwrap(),
+        );
+    }
+    let report = last.unwrap();
+    let now = report.decision_at_ms;
+    let mut protection = prior.unwrap_or_else(|| {
+        create_protection(
+            "ETHUSDT",
+            DatasetAvailability::SyntheticFixture,
+            d("0.01"),
+            500,
+        )
+        .unwrap()
+    });
+    let mark = PriceEvidence {
+        symbol: "ETHUSDT",
+        price: d("10.1"),
+        effective_at_ms: now,
+        available_at_ms: now,
+        receipt: "entry-mark",
+    };
+    let report = protection
+        .apply(ProtectionEvent::Observe(ProtectionObservation {
+            now_ms: now,
+            bar: Some(&report),
+            best_ask: Some(PriceEvidence {
+                receipt: "entry-ask",
+                ..mark
+            }),
+            best_bid: None,
+            mark: Some(mark),
+            possible_liquidation: false,
+            emergency_reduction: false,
+        }))
+        .unwrap();
+    assert_eq!(report.action, Some(ProtectionAction::PrepareEntry));
+    (protection, report)
+}
+
+fn gate_admit(
+    limits: &mut futures_lab::LimitSession,
+    ledger: &futures_lab::LedgerSession,
+    protection: &futures_lab::ProtectionSession,
+    report: &futures_lab::ProtectionReport,
+) -> futures_lab::EntryDecision {
+    use futures_lab::{
+        BookEvidence, BookLevel, CostProfile, EvidenceKind, FundingBasis, FundingEstimate,
+        FundingInterval, LotCostRequest, PriceEvidence, RiskSchedule, RiskTier, Stamp, TermVersion,
+    };
+    let now = report.decision_at_ms;
+    let spec = market_spec();
+    let mut terms = market_terms();
+    terms
+        .append_tier(TermVersion {
+            revision: 1,
+            effective_from_ms: START,
+            effective_until_ms: START + DAY,
+            available_at_ms: START,
+            source_ref: "tier".into(),
+            evidence: EvidenceKind::Scenario,
+            value: RiskSchedule {
+                tiers: vec![RiskTier {
+                    id: 1,
+                    symbol: "ETHUSDT".into(),
+                    limit_notional: d("100000"),
+                    maintenance_margin_percent: d("0.5"),
+                    initial_margin_percent: d("2"),
+                    lowest: true,
+                    max_leverage: d("50"),
+                    maintenance_margin_deduction: Decimal::ZERO,
+                }],
+            },
+        })
+        .unwrap();
+    terms
+        .append_interval(TermVersion {
+            revision: 1,
+            effective_from_ms: START,
+            effective_until_ms: START + 8 * DAY,
+            available_at_ms: START,
+            source_ref: "interval".into(),
+            evidence: EvidenceKind::Scenario,
+            value: FundingInterval {
+                minutes: 480,
+                anchor_ms: 28_800_000,
+            },
+        })
+        .unwrap();
+    let stamp = Stamp {
+        effective_at_ms: now,
+        available_at_ms: now,
+        raw_sha256: "c".repeat(64),
+        receipt: "spec".into(),
+    };
+    let bids = [BookLevel {
+        price: d("10.09"),
+        quantity: d("10"),
+    }];
+    let asks = [BookLevel {
+        price: d("10.1"),
+        quantity: d("10"),
+    }];
+    let estimate = FundingEstimate {
+        symbol: "ETHUSDT".into(),
+        settlement_ms: now.div_ceil(28_800_000) * 28_800_000,
+        estimated_rate: d("0.0001"),
+        available_at_ms: now,
+        receipt: "funding".into(),
+    };
+    limits
+        .admit_entry(
+            ledger,
+            protection,
+            LotCostRequest {
+                spec: &spec,
+                spec_stamp: &stamp,
+                terms: &terms,
+                side: report.side.unwrap(),
+                quantity: d("99"),
+                reference_price: report.reference_price.unwrap(),
+                stop_price: report.stop.unwrap(),
+                mark: PriceEvidence {
+                    symbol: "ETHUSDT",
+                    price: report.mark_price.unwrap(),
+                    effective_at_ms: report.mark_effective_at_ms.unwrap(),
+                    available_at_ms: report.mark_available_at_ms.unwrap(),
+                    receipt: report.mark_receipt.as_deref().unwrap(),
+                },
+                book: BookEvidence {
+                    symbol: "ETHUSDT",
+                    effective_at_ms: now,
+                    available_at_ms: now,
+                    receipt: "entry-book",
+                    bids: &bids,
+                    asks: &asks,
+                },
+                estimate: &estimate,
+                funding_basis: FundingBasis::SpecificationBound,
+                profile: CostProfile::Baseline,
+                as_of_ms: now,
+                max_quote_age_ms: 500,
+                max_spec_age_ms: 500,
+                max_funding_age_ms: 500,
+            },
+        )
+        .unwrap()
+}
+
+#[test]
+fn entry_candidate_is_consumed_across_restart_and_zero_fill_cancellation() {
+    use futures_lab::{EntryDecision, EntryDenial, PositionGatePhase};
+    let dir = tempdir().unwrap();
+    let ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+    let path = dir.path().join("limits.ndjson");
+    let mut limits = create_limits(&path, configuration()).unwrap();
+    let signal = START + 3_600_000;
+    let (protection, report) = gate_candidate(signal);
+    let at = report.decision_at_ms;
+    limits
+        .observe_ledger(&ledger, "first", at, true, None)
+        .unwrap();
+    let EntryDecision::Admitted(intent) = gate_admit(&mut limits, &ledger, &protection, &report)
+    else {
+        panic!("no admission")
+    };
+    assert!(intent.quantity > Decimal::ZERO && intent.quantity < d("99"));
+    assert_eq!(intent.epoch, 1);
+    assert_eq!(
+        limits.state().position_gate.as_ref().unwrap().phase,
+        PositionGatePhase::EntryPending
+    );
+    let pin = limits.pin();
+    assert_eq!(
+        gate_admit(&mut limits, &ledger, &protection, &report),
+        EntryDecision::Denied(EntryDenial::AlreadyConsumed)
+    );
+    assert_eq!(limits.pin(), pin);
+    drop(limits);
+    let mut limits = open_limits(&path, &pin).unwrap();
+    assert_eq!(
+        limits.state().position_gate.as_ref().unwrap().phase,
+        PositionGatePhase::EntryPending
+    );
+    limits
+        .finalize_entry(&ledger, &intent.intent_id, at + 1, true)
+        .unwrap();
+    assert_eq!(
+        limits.state().position_gate.as_ref().unwrap().phase,
+        PositionGatePhase::Flat
+    );
+    let (mut prior, earlier) = gate_candidate(signal - 3_600_000);
+    prior
+        .apply(futures_lab::ProtectionEvent::Reconcile(
+            futures_lab::Reconciliation {
+                signal_ms: earlier.signal_ms.unwrap(),
+                action_id: earlier.action_id.unwrap(),
+                kind: futures_lab::ReconciliationKind::Cancelled,
+                effective_at_ms: earlier.decision_at_ms + 1,
+                available_at_ms: earlier.decision_at_ms + 1,
+                remaining: Decimal::ZERO,
+            },
+        ))
+        .unwrap();
+    let (replayed, same) = gate_candidate_with(signal, Some(prior));
+    assert_ne!(same.action_id, report.action_id);
+    limits
+        .observe_ledger(&ledger, "resync", at + 1, true, None)
+        .unwrap();
+    assert_eq!(
+        gate_admit(&mut limits, &ledger, &replayed, &same),
+        EntryDecision::Denied(EntryDenial::AlreadyConsumed)
+    );
+    let (next, report) = gate_candidate(signal + 3_600_000);
+    limits
+        .observe_ledger(&ledger, "next", report.decision_at_ms, true, None)
+        .unwrap();
+    let EntryDecision::Admitted(second) = gate_admit(&mut limits, &ledger, &next, &report) else {
+        panic!("next candidate denied")
+    };
+    assert_eq!(second.epoch, 1);
+    assert_ne!(second.intent_id, intent.intent_id);
+}
+
+#[test]
+fn entry_requires_current_valuation_and_partial_fill_must_be_sealed() {
+    use futures_lab::{EntryDecision, EntryDenial, LedgerEvent, PositionGatePhase};
+    let dir = tempdir().unwrap();
+    let mut ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+    let mut limits = create_limits(&dir.path().join("limits.ndjson"), configuration()).unwrap();
+    let (protection, mut report) = gate_candidate(START + 3_600_000);
+    let at = report.decision_at_ms;
+    limits
+        .observe_ledger(&ledger, "old", at - 1, true, None)
+        .unwrap();
+    assert_eq!(
+        gate_admit(&mut limits, &ledger, &protection, &report),
+        EntryDecision::Denied(EntryDenial::FinancialNotReady)
+    );
+    limits
+        .observe_ledger(&ledger, "current", at, true, None)
+        .unwrap();
+    let original_stop = report.stop;
+    report.stop = Some(original_stop.unwrap() - d("0.01"));
+    assert_eq!(
+        gate_admit(&mut limits, &ledger, &protection, &report),
+        EntryDecision::Denied(EntryDenial::CandidateMismatch)
+    );
+    assert!(limits.state().position_gate.is_none());
+    report.stop = original_stop;
+    let EntryDecision::Admitted(intent) = gate_admit(&mut limits, &ledger, &protection, &report)
+    else {
+        panic!("no admission")
+    };
+    let q = d("0.1");
+    assert!(q < intent.quantity);
+    ledger
+        .apply(LedgerEvent::OpenFill {
+            position_epoch: intent.epoch,
+            intent_id: intent.intent_id.clone(),
+            fill_id: "partial".into(),
+            side: intent.candidate.side,
+            quantity: q,
+            price: d("10.1"),
+            fee_rate: d("0.00055"),
+            collateral: d("1.01"),
+            close_reserve: d("0.01"),
+            effective_at_ms: at + 1,
+            available_at_ms: at + 1,
+        })
+        .unwrap();
+    assert!(
+        limits
+            .finalize_entry(&ledger, &intent.intent_id, at + 1, true)
+            .is_err()
+    );
+    assert_eq!(
+        limits.state().position_gate.as_ref().unwrap().phase,
+        PositionGatePhase::EntryPending
+    );
+    ledger
+        .apply(LedgerEvent::FinishOpening {
+            position_epoch: intent.epoch,
+            intent_id: intent.intent_id.clone(),
+            available_at_ms: at + 2,
+        })
+        .unwrap();
+    assert!(
+        limits
+            .finalize_entry(&ledger, &intent.intent_id, at + 2, false)
+            .is_err()
+    );
+    limits
+        .finalize_entry(&ledger, &intent.intent_id, at + 2, true)
+        .unwrap();
+    let state = limits.state().position_gate.as_ref().unwrap();
+    assert_eq!(state.phase, PositionGatePhase::Open);
+    assert_eq!(state.remaining, q);
+    let pin = limits.pin();
+    let ordinal = pin.rows;
+    let ledger_pin = ledger.pin();
+    drop(limits);
+    drop(ledger);
+    let mut limits = open_limits(&dir.path().join("limits.ndjson"), &pin).unwrap();
+    let ledger =
+        futures_lab::open_ledger(&dir.path().join("ledger.ndjson"), Some(&ledger_pin)).unwrap();
+    assert_eq!(limits.state().position_gate.as_ref().unwrap().remaining, q);
+    assert_eq!(
+        limits
+            .finalize_entry(&ledger, &intent.intent_id, at + 2, true)
+            .unwrap(),
+        futures_lab::LimitOutcome::Duplicate { ordinal }
+    );
+    assert_eq!(limits.pin(), pin);
+    let (other, report) = gate_candidate(intent.candidate.signal_ms + 3_600_000);
+    assert_eq!(
+        gate_admit(&mut limits, &ledger, &other, &report),
+        EntryDecision::Denied(EntryDenial::Exposure)
+    );
+}
+
+#[test]
+fn gate_reads_exact_v2_prefix_and_goal_does_not_change_intent() {
+    use futures_lab::{EntryDecision, Error, LimitPin};
+    let mut baseline = None;
+    for target in ["5", "10"] {
+        let dir = tempdir().unwrap();
+        let goal = dir.path().join("goal.json");
+        std::fs::write(
+            &goal,
+            format!(r#"{{"initial_rub":"10000","weekly_return_percent":"{target}","weeks":52}}"#),
+        )
+        .unwrap();
+        let report = futures_lab::run(["goal".into(), goal.into_os_string()]).unwrap();
+        let goal_json = serde_json::to_value(report).unwrap();
+        assert_eq!(goal_json["weekly_return_percent"], target);
+        let ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+        let path = dir.path().join("limits.ndjson");
+        let v2 = include_bytes!("fixtures/limits-v2.ndjson");
+        std::fs::write(&path, v2).unwrap();
+        let pin = LimitPin {
+            rows: 1,
+            journal_sha256: "fd82165068fae6ab3aaa564cbe635f499913e102a163d800f4c5e3d34fe0037e"
+                .into(),
+        };
+        let mut limits = open_limits(&path, &pin).unwrap();
+        let (p, r) = gate_candidate(START + 3_600_000);
+        limits
+            .observe_ledger(&ledger, "resync", r.decision_at_ms, true, None)
+            .unwrap();
+        let EntryDecision::Admitted(intent) = gate_admit(&mut limits, &ledger, &p, &r) else {
+            panic!("no admission")
+        };
+        assert_eq!(limits.entries()[0].row.version, 2);
+        assert_eq!(limits.entries()[2].row.version, 3);
+        assert_eq!(limits.state().high_water, d("100"));
+        let checkpoint = limits.pin();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(v2));
+        if let Some((prior, prior_pin, prior_bytes)) = &baseline {
+            assert_eq!(prior, &intent);
+            assert_eq!(prior_pin, &checkpoint);
+            assert_eq!(prior_bytes, &bytes);
+        } else {
+            baseline = Some((intent, checkpoint.clone(), bytes));
+        }
+        let forged = limits.entries()[2].row.observation.clone();
+        assert!(matches!(limits.apply(forged), Err(Error::InvalidLimits)));
+        assert_eq!(limits.pin(), checkpoint);
+        drop(limits);
+        let reopened = open_limits(&path, &pin).unwrap();
+        assert_eq!(reopened.pin(), checkpoint);
+    }
+}
+
+#[test]
+fn opening_reconciliation_rejects_wrong_intent_late_and_excess_fills() {
+    use futures_lab::{EntryDecision, EntryDenial, LedgerEvent, PositionGatePhase};
+    for variant in ["wrong-id", "at-deadline", "overfill"] {
+        let dir = tempdir().unwrap();
+        let mut ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+        let mut limits = create_limits(&dir.path().join("limits.ndjson"), configuration()).unwrap();
+        let (p, r) = gate_candidate(START + 3_600_000);
+        limits
+            .observe_ledger(&ledger, "first", r.decision_at_ms, true, None)
+            .unwrap();
+        let EntryDecision::Admitted(intent) = gate_admit(&mut limits, &ledger, &p, &r) else {
+            panic!("no admission")
+        };
+        let effective = if variant == "at-deadline" {
+            intent.candidate.deadline_ms
+        } else {
+            r.decision_at_ms + 1
+        };
+        let quantity = if variant == "overfill" {
+            intent.quantity + d("0.1")
+        } else {
+            d("0.1")
+        };
+        let id = if variant == "wrong-id" {
+            "wrong".to_owned()
+        } else {
+            intent.intent_id.clone()
+        };
+        ledger
+            .apply(LedgerEvent::OpenFill {
+                position_epoch: intent.epoch,
+                intent_id: id.clone(),
+                fill_id: "fill".into(),
+                side: intent.candidate.side,
+                quantity,
+                price: d("10.1"),
+                fee_rate: d("0.00055"),
+                collateral: quantity * d("10.1"),
+                close_reserve: d("0.01"),
+                effective_at_ms: effective,
+                available_at_ms: effective,
+            })
+            .unwrap();
+        ledger
+            .apply(LedgerEvent::FinishOpening {
+                position_epoch: intent.epoch,
+                intent_id: id,
+                available_at_ms: effective + 1,
+            })
+            .unwrap();
+        let pin = limits.pin();
+        assert!(
+            limits
+                .finalize_entry(&ledger, &intent.intent_id, effective + 1, true)
+                .is_err(),
+            "{variant}"
+        );
+        assert_eq!(limits.pin(), pin);
+        assert_eq!(
+            limits.state().position_gate.as_ref().unwrap().phase,
+            PositionGatePhase::EntryPending
+        );
+        let (next, r) = gate_candidate(intent.candidate.signal_ms + 3_600_000);
+        assert_eq!(
+            gate_admit(&mut limits, &ledger, &next, &r),
+            EntryDecision::Denied(EntryDenial::Exposure)
+        );
+    }
+}
+
+#[test]
+fn gate_requires_both_durable_journals_and_rejects_untracked_flat_history() {
+    use futures_lab::{EntryDecision, EntryDenial, LedgerEvent, PositionSide};
+    let dir = tempdir().unwrap();
+    let ledger_path = dir.path().join("ledger.ndjson");
+    let path = dir.path().join("limits.ndjson");
+    let ledger = create_ledger(&ledger_path, spec()).unwrap();
+    let mut limits = create_limits(&path, configuration()).unwrap();
+    let (p, r) = gate_candidate(START + 3_600_000);
+    let now = r.decision_at_ms;
+    limits
+        .observe_ledger(&ledger, "first", now, true, None)
+        .unwrap();
+    let pin = limits.pin();
+    std::fs::rename(&path, dir.path().join("detached")).unwrap();
+    assert_eq!(
+        gate_admit(&mut limits, &ledger, &p, &r),
+        EntryDecision::Denied(EntryDenial::FinancialNotReady)
+    );
+    assert_eq!(limits.pin(), pin);
+    assert!(limits.state().position_gate.is_none());
+    std::fs::rename(dir.path().join("detached"), &path).unwrap();
+    drop(limits);
+    let mut limits = open_limits(&path, &pin).unwrap();
+    limits
+        .observe_ledger(&ledger, "reconciled", now, true, None)
+        .unwrap();
+    std::fs::rename(&ledger_path, dir.path().join("ledger-detached")).unwrap();
+    assert_eq!(
+        gate_admit(&mut limits, &ledger, &p, &r),
+        EntryDecision::Denied(EntryDenial::FinancialNotReady)
+    );
+    assert!(limits.state().position_gate.is_none());
+
+    let mut ledger = create_ledger(&dir.path().join("untracked.ndjson"), spec()).unwrap();
+    opened(&mut ledger, PositionSide::Long);
+    ledger
+        .apply(LedgerEvent::CloseFill {
+            position_epoch: 1,
+            intent_id: "unauthorized-close".into(),
+            fill_id: "closed".into(),
+            quantity: d("1"),
+            price: d("10"),
+            fee_rate: d("0.00055"),
+            effective_at_ms: START + 4,
+            available_at_ms: START + 4,
+        })
+        .unwrap();
+    assert!(ledger.view().open_quantity.is_zero());
+    let mut limits = create_limits(&dir.path().join("limits-new.ndjson"), configuration()).unwrap();
+    limits
+        .observe_ledger(&ledger, "new", now, true, None)
+        .unwrap();
+    assert!(limits.verified_financial_ready_at(&ledger, now));
+    assert_eq!(
+        gate_admit(&mut limits, &ledger, &p, &r),
+        EntryDecision::Denied(EntryDenial::UntrackedLedger)
+    );
+    assert!(limits.state().position_gate.is_none());
+}
+
+#[test]
+fn opening_reconciliation_accepts_late_known_cash_adjustments_without_addon() {
+    use futures_lab::{EntryDecision, FundingMark, LedgerEvent, PositionGatePhase, SettledFunding};
+    let dir = tempdir().unwrap();
+    let mut ledger = create_ledger(&dir.path().join("ledger.ndjson"), spec()).unwrap();
+    let mut limits = create_limits(&dir.path().join("limits.ndjson"), configuration()).unwrap();
+    let (p, r) = gate_candidate(START + 3_600_000);
+    let at = r.decision_at_ms;
+    limits
+        .observe_ledger(&ledger, "first", at, true, None)
+        .unwrap();
+    let EntryDecision::Admitted(intent) = gate_admit(&mut limits, &ledger, &p, &r) else {
+        panic!("no admission")
+    };
+    ledger
+        .apply(LedgerEvent::OpenFill {
+            position_epoch: intent.epoch,
+            intent_id: intent.intent_id.clone(),
+            fill_id: "partial".into(),
+            side: intent.candidate.side,
+            quantity: d("0.1"),
+            price: d("10.1"),
+            fee_rate: d("0.00055"),
+            collateral: d("1.01"),
+            close_reserve: d("0.01"),
+            effective_at_ms: at + 1,
+            available_at_ms: at + 1,
+        })
+        .unwrap();
+    ledger
+        .apply(LedgerEvent::FinishOpening {
+            position_epoch: intent.epoch,
+            intent_id: intent.intent_id.clone(),
+            available_at_ms: at + 2,
+        })
+        .unwrap();
+    let settle = at + 10_000;
+    ledger
+        .apply(LedgerEvent::SettleFunding {
+            position_epoch: intent.epoch,
+            symbol: "ETHUSDT".into(),
+            settled: SettledFunding {
+                settlement_ms: settle,
+                settled_rate: d("0.001"),
+                available_at_ms: settle + 1,
+                receipt: "funding-known".into(),
+            },
+            mark: FundingMark {
+                price: d("10.1"),
+                effective_at_ms: settle,
+                available_at_ms: settle + 1,
+                source_ref: "mark-known".into(),
+            },
+            fills_complete_through_ms: settle + 5000,
+            available_at_ms: settle + 5001,
+        })
+        .unwrap();
+    ledger
+        .apply(LedgerEvent::CorrectFee {
+            position_epoch: intent.epoch,
+            intent_id: intent.intent_id.clone(),
+            fill_id: "partial".into(),
+            correction_id: "fee-correction".into(),
+            expected_revision: 1,
+            corrected_fee_rate: d("0.0006"),
+            available_at_ms: settle + 5002,
+        })
+        .unwrap();
+    limits
+        .finalize_entry(&ledger, &intent.intent_id, settle + 5002, true)
+        .unwrap();
+    let gate = limits.state().position_gate.as_ref().unwrap();
+    assert_eq!(gate.phase, PositionGatePhase::Open);
+    assert_eq!(gate.remaining, d("0.1"));
+    assert_eq!(gate.first_fill_ms, Some(at + 1));
+    assert_eq!(gate.ledger_pin, ledger.pin());
+    assert_eq!(ledger.view().funding_net, d("-0.00101"));
+    assert_eq!(ledger.view().fees_paid, d("0.000606"));
 }

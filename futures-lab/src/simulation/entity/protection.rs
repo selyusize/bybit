@@ -2,7 +2,8 @@
 mod protection;
 
 pub use protection::{
-    ExitReason, PriceEvidence, ProtectionAction, ProtectionEvent, ProtectionObservation,
-    ProtectionPhase, ProtectionReport, ProtectionSkip, Reconciliation, ReconciliationKind,
+    ExitReason, FrozenCandidate, PriceEvidence, ProtectionAction, ProtectionEvent,
+    ProtectionObservation, ProtectionPhase, ProtectionReport, ProtectionSkip, Reconciliation,
+    ReconciliationKind,
 };
 pub(crate) use protection::{ProtectionState, stop_level};

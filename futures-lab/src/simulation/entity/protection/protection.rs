@@ -8,7 +8,7 @@ use crate::{
     },
 };
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const HOUR_MS: u64 = 3_600_000;
 const HOLD_MS: u64 = 168 * HOUR_MS;
@@ -131,8 +131,33 @@ pub struct ProtectionReport {
     pub version_blocked: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrozenCandidate {
+    pub symbol: String,
+    pub availability_model: DatasetAvailability,
+    pub signal_ms: u64,
+    pub decision_ms: u64,
+    pub deadline_ms: u64,
+    pub side: PositionSide,
+    pub reference: Decimal,
+    pub reference_effective_ms: u64,
+    pub reference_available_ms: u64,
+    pub reference_receipt: String,
+    pub stop: Decimal,
+    pub atr: Decimal,
+    pub tick: Decimal,
+    pub action_id: u64,
+    pub bar_receipt: String,
+    pub mark: Decimal,
+    pub mark_effective_ms: u64,
+    pub mark_available_ms: u64,
+    pub mark_receipt: String,
+}
+
 #[derive(Clone)]
 struct Entry {
+    admission: FrozenCandidate,
     signal_ms: u64,
     decision_ms: u64,
     deadline_ms: u64,
@@ -262,6 +287,19 @@ impl ProtectionState {
             reentry_after: 0,
             version_blocked: false,
         })
+    }
+
+    pub(crate) fn admission_candidate(&self) -> Option<&FrozenCandidate> {
+        match &self.exposure {
+            Exposure::Pending(entry)
+                if !self.version_blocked
+                    && entry.cancellation.is_none()
+                    && self.last_now == entry.decision_ms =>
+            {
+                Some(&entry.admission)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn apply(&mut self, event: ProtectionEvent<'_>) -> Result<ProtectionReport, Error> {
@@ -507,6 +545,29 @@ impl ProtectionState {
                                                 .ok_or(Error::Arithmetic)?;
                                             report.action_id = Some(next.last_action_id);
                                             next.exposure = Exposure::Pending(Entry {
+                                                admission: FrozenCandidate {
+                                                    symbol: self.symbol.clone(),
+                                                    availability_model: self.availability,
+                                                    signal_ms: b.effective_at_ms,
+                                                    decision_ms: now,
+                                                    deadline_ms: b.entry_deadline_ms,
+                                                    side,
+                                                    reference: reference.price,
+                                                    reference_effective_ms: reference
+                                                        .effective_at_ms,
+                                                    reference_available_ms: reference
+                                                        .available_at_ms,
+                                                    reference_receipt: reference.receipt.to_owned(),
+                                                    stop,
+                                                    atr: a,
+                                                    tick: self.tick,
+                                                    action_id: next.last_action_id,
+                                                    bar_receipt: b.receipt.clone(),
+                                                    mark: mark.price,
+                                                    mark_effective_ms: mark.effective_at_ms,
+                                                    mark_available_ms: mark.available_at_ms,
+                                                    mark_receipt: mark.receipt.to_owned(),
+                                                },
                                                 signal_ms: b.effective_at_ms,
                                                 decision_ms: now,
                                                 deadline_ms: b.entry_deadline_ms,

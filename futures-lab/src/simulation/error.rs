@@ -132,6 +132,8 @@ pub enum Error {
     LimitsStorage,
     #[error("Журнал лимитов занят другим писателем")]
     LimitsBusy,
+    #[error("Недопустимый переход допуска виртуальной позиции или неполная сверка")]
+    InvalidPositionGate,
     #[error("Превышен допустимый размер журнала лимитов")]
     LimitsCapacity,
 }

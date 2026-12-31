@@ -1,3 +1,4 @@
+use super::{PositionGateEvent, PositionGateState};
 use crate::simulation::entity::ledger::{LedgerPin, LedgerSpec, PositionSide};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,8 @@ pub struct LimitObservation {
     pub reconciled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_ledger_pin: Option<LedgerPin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_event: Option<PositionGateEvent>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -114,6 +117,8 @@ pub struct LimitState {
     pub last_decision_ms: Option<u64>,
     pub last_valuation: Option<LimitValuation>,
     pub last_ledger_pin: LedgerPin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_gate: Option<PositionGateState>,
 }
 
 impl LimitState {

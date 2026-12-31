@@ -328,6 +328,11 @@ impl LimitSession {
             && self.state().last_decision_ms == Some(decision_ms)
             && self.entries().last().is_some_and(|e| {
                 e.row.observation.reconciled
+                    && e.row
+                        .observation
+                        .valuation
+                        .as_ref()
+                        .is_some_and(|v| v.derived.is_some())
                     && e.row.observation.checked_ledger_pin.as_ref() == Some(&ledger.pin())
             })
             && self
@@ -378,6 +383,142 @@ impl LimitSession {
             reconciled,
             checked_ledger_pin: (ledger.ledger.last_available_ms() <= decision_ms)
                 .then(|| ledger.pin()),
+            position_event: None,
+        })
+    }
+
+    pub fn admit_entry(
+        &mut self,
+        ledger: &LedgerSession,
+        protection: &ProtectionSession,
+        lot: crate::LotCostRequest<'_>,
+    ) -> Result<crate::EntryDecision, Error> {
+        use crate::{
+            EntryDecision, EntryDenial, F1SizingRequest, GridDisposition, PositionGateEvent,
+            simulation::entity::limits::{entry_denial, make_intent},
+        };
+        let Some(candidate) = protection.state.admission_candidate() else {
+            return Ok(EntryDecision::Denied(EntryDenial::NoCandidate));
+        };
+        if let Some(reason) = entry_denial(self.state(), &ledger.ledger, candidate) {
+            return Ok(EntryDecision::Denied(reason));
+        }
+        if !self.verified_financial_ready_at(ledger, candidate.decision_ms) {
+            return Ok(EntryDecision::Denied(EntryDenial::FinancialNotReady));
+        }
+        if candidate.symbol != self.spec().ledger.symbol
+            || candidate.symbol != lot.spec.symbol
+            || candidate.side != lot.side
+            || candidate.reference != lot.reference_price
+            || candidate.stop != lot.stop_price
+            || candidate.tick != lot.spec.tick_size
+            || candidate.decision_ms != lot.as_of_ms
+            || candidate.mark != lot.mark.price
+            || candidate.mark_effective_ms != lot.mark.effective_at_ms
+            || candidate.mark_available_ms != lot.mark.available_at_ms
+            || candidate.mark_receipt != lot.mark.receipt
+            || lot.max_quote_age_ms > self.spec().max_valuation_age_ms
+            || candidate
+                .decision_ms
+                .saturating_sub(candidate.reference_effective_ms)
+                > self.spec().max_valuation_age_ms
+        {
+            return Ok(EntryDecision::Denied(EntryDenial::CandidateMismatch));
+        }
+        let request = F1SizingRequest {
+            lot,
+            volatility: candidate.atr,
+            conservative_equity: self
+                .state()
+                .current_equity
+                .ok_or(Error::InvalidPositionGate)?,
+            day_start_equity: self
+                .state()
+                .day
+                .baseline
+                .ok_or(Error::InvalidPositionGate)?,
+            free_balance: ledger.view().free_balance,
+        };
+        let report = assess_f1_size(request)?;
+        if report.disposition != GridDisposition::ScenarioCandidate {
+            return Ok(EntryDecision::Denied(EntryDenial::SizingRejected));
+        }
+        let intent = make_intent(self.state(), &ledger.ledger, candidate, &report)?;
+        let outcome = self.apply_observation(crate::LimitObservation {
+            id: format!("gate-admit:{}", candidate.signal_ms),
+            decision_ms: candidate.decision_ms,
+            valuation: None,
+            reconciled: true,
+            checked_ledger_pin: Some(ledger.pin()),
+            position_event: Some(PositionGateEvent::Admit(Box::new(intent.clone()))),
+        })?;
+        match outcome {
+            crate::LimitOutcome::Applied { .. } => Ok(EntryDecision::Admitted(Box::new(intent))),
+            crate::LimitOutcome::Duplicate { .. } => {
+                Ok(EntryDecision::Denied(EntryDenial::AlreadyConsumed))
+            }
+            crate::LimitOutcome::Conflict { .. } => {
+                Ok(EntryDecision::Denied(EntryDenial::JournalConflict))
+            }
+        }
+    }
+
+    pub fn finalize_entry(
+        &mut self,
+        ledger: &LedgerSession,
+        intent_id: &str,
+        decision_ms: u64,
+        fills_complete: bool,
+    ) -> Result<crate::LimitOutcome, Error> {
+        use crate::{
+            PositionGateEvent, PositionGatePhase,
+            simulation::{
+                entity::limits::reconcile_opening,
+                port::{ledger::Journal as LedgerJournal, limits::Journal as LimitsJournal},
+            },
+        };
+        if !fills_complete
+            || self.failed
+            || ledger.failed
+            || LimitsJournal::ensure_ready(&self.journal).is_err()
+            || LedgerJournal::ensure_ready(&ledger.journal).is_err()
+            || ledger.spec() != &self.spec().ledger
+            || ledger.ledger.last_available_ms() > decision_ms
+            || ledger
+                .ledger
+                .verify_prefix(&self.state().last_ledger_pin)
+                .is_err()
+        {
+            self.requires_sync = true;
+            return Err(Error::InvalidPositionGate);
+        }
+        if let Some(entry) = self.entries().iter().rev().find(|e| {
+            e.row.observation.decision_ms == decision_ms
+            && e.row.observation.checked_ledger_pin.as_ref() == Some(&ledger.pin())
+            && matches!(&e.row.observation.position_event, Some(PositionGateEvent::FinalizeOpening(f)) if f.intent_id == intent_id)
+        }) {
+            return Ok(crate::LimitOutcome::Duplicate { ordinal: entry.row.ordinal });
+        }
+        let Some(gate) = &self.state().position_gate else {
+            return Err(Error::InvalidPositionGate);
+        };
+        if gate.phase != PositionGatePhase::EntryPending || gate.entry.intent_id != intent_id {
+            return Err(Error::InvalidPositionGate);
+        }
+        let finalization = match reconcile_opening(gate, &ledger.ledger, decision_ms) {
+            Ok(finalization) => finalization,
+            Err(error) => {
+                self.requires_sync = true;
+                return Err(error);
+            }
+        };
+        self.apply_observation(crate::LimitObservation {
+            id: format!("gate-open-final:{}", gate.entry.candidate.signal_ms),
+            decision_ms,
+            valuation: None,
+            reconciled: true,
+            checked_ledger_pin: Some(ledger.pin()),
+            position_event: Some(PositionGateEvent::FinalizeOpening(finalization)),
         })
     }
 
@@ -385,7 +526,8 @@ impl LimitSession {
         &mut self,
         observation: crate::LimitObservation,
     ) -> Result<crate::LimitOutcome, Error> {
-        if observation.checked_ledger_pin.is_some()
+        if observation.position_event.is_some()
+            || observation.checked_ledger_pin.is_some()
             || observation
                 .valuation
                 .as_ref()
