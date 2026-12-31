@@ -215,3 +215,26 @@ pub fn assess_margin(request: crate::MarginRequest<'_>) -> Result<crate::MarginR
     use crate::simulation::command::assess_margin::{Command, Handler};
     Handler.handle(Command { request })
 }
+
+pub struct TrendSession {
+    state: crate::simulation::entity::trend::TrendState,
+}
+
+impl TrendSession {
+    pub fn observe(&mut self, input: crate::TrendInput<'_>) -> Result<crate::TrendReport, Error> {
+        use crate::simulation::command::observe_trend::{Command, Handler};
+        Handler.handle(Command {
+            state: &mut self.state,
+            input,
+        })
+    }
+}
+
+pub fn create_trend(
+    symbol: &str,
+    availability: crate::DatasetAvailability,
+) -> Result<TrendSession, Error> {
+    Ok(TrendSession {
+        state: crate::simulation::entity::trend::TrendState::new(symbol, availability)?,
+    })
+}

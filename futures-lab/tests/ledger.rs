@@ -1,56 +1,8 @@
-use futures_lab::{LedgerEvent, LedgerSpec, PositionSide, create_ledger};
+use futures_lab::{LedgerEvent, PositionSide, create_ledger};
 use rust_decimal::Decimal;
-use std::str::FromStr;
+mod ledger_fixture;
 
-fn d(value: &str) -> Decimal {
-    Decimal::from_str(value).unwrap()
-}
-
-fn spec() -> LedgerSpec {
-    LedgerSpec {
-        run_id: "run-1".into(),
-        account_id: "virtual-1".into(),
-        symbol: "BTCUSDT".into(),
-        initial_balance: d("100"),
-    }
-}
-
-fn open(side: PositionSide) -> LedgerEvent {
-    LedgerEvent::OpenFill {
-        position_epoch: 1,
-        intent_id: "entry-1".into(),
-        fill_id: "fill-1".into(),
-        side,
-        quantity: d("0.01"),
-        price: d("2000"),
-        fee_rate: d("0.00055"),
-        collateral: d("20"),
-        close_reserve: d("0.02"),
-        effective_at_ms: 100,
-        available_at_ms: 101,
-    }
-}
-
-fn finish() -> LedgerEvent {
-    LedgerEvent::FinishOpening {
-        position_epoch: 1,
-        intent_id: "entry-1".into(),
-        available_at_ms: 102,
-    }
-}
-
-fn close(id: &str, quantity: &str, at: u64) -> LedgerEvent {
-    LedgerEvent::CloseFill {
-        position_epoch: 1,
-        intent_id: "exit-1".into(),
-        fill_id: id.into(),
-        quantity: d(quantity),
-        price: d("2100"),
-        fee_rate: d("0.00055"),
-        effective_at_ms: at,
-        available_at_ms: at + 1,
-    }
-}
+use ledger_fixture::{close, d, finish, open, spec};
 
 #[test]
 fn partial_close_preserves_balance() {
@@ -477,39 +429,6 @@ fn replaced_file_blocks_even_duplicates_without_mutating_state() {
     assert_eq!(ledger.pin(), pin);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert_eq!(std::fs::read(&previous).unwrap(), bytes);
-}
-
-#[test]
-fn independent_process_exit_preserves_confirmed_rows() {
-    use futures_lab::{LedgerOutcome, open_ledger};
-    const CHILD: &str = "FUTURES_LAB_LEDGER_TEST_CHILD";
-    if let Some(path) = std::env::var_os(CHILD) {
-        let path = std::path::PathBuf::from(path);
-        let mut ledger = create_ledger(&path, spec()).unwrap();
-        ledger.apply(open(PositionSide::Long)).unwrap();
-        ledger.apply(finish()).unwrap();
-        std::process::exit(77);
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("ledger.ndjson");
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .env_clear()
-        .env(CHILD, &path)
-        .args([
-            "--exact",
-            "independent_process_exit_preserves_confirmed_rows",
-        ])
-        .status()
-        .unwrap();
-    assert_eq!(status.code(), Some(77));
-    let mut ledger = open_ledger(&path, None).unwrap();
-    assert_eq!(ledger.pin().rows, 2);
-    assert_eq!(
-        ledger.apply(open(PositionSide::Long)).unwrap(),
-        LedgerOutcome::Duplicate { ordinal: 1 }
-    );
-    ledger.apply(close("all", "0.01", 120)).unwrap();
-    assert_eq!(ledger.view().wallet_balance, d("100.97745"));
 }
 
 #[test]

@@ -54,3 +54,9 @@ pub use bootstrap::assess_margin;
 pub use simulation::entity::margin::{
     LiquidationBoundary, MarginMode, MarginReport, MarginRequest, MarginStatus,
 };
+
+pub use bootstrap::{TrendSession, create_trend};
+pub use simulation::entity::trend::{
+    TrendDirection, TrendDisposition, TrendExposure, TrendInput, TrendRegime, TrendReport,
+    TrendVolatility,
+};

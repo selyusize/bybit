@@ -16,3 +16,5 @@ pub(crate) mod replay_dataset;
 pub(crate) mod record_ledger;
 
 pub(crate) mod assess_margin;
+
+pub(crate) mod observe_trend;
