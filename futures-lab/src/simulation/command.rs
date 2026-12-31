@@ -5,3 +5,6 @@ pub(crate) mod accept_market;
 pub(crate) mod calculate_sizing;
 
 pub(crate) mod read_history;
+
+pub(crate) mod assess_history;
+pub(crate) mod read_funding_history;

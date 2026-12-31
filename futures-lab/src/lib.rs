@@ -19,3 +19,15 @@ pub use simulation::command::read_history::Command as HistoryRequest;
 pub use simulation::entity::candle_history::{
     Candle, CandleInterval, CandleKind, CandleValues, HistoryReport, PageEvidence,
 };
+
+pub use bootstrap::{assess_history, read_funding_history};
+pub use simulation::command::assess_history::{
+    Command as AssessmentRequest, DailyAssessment, HistoryAssessment, MarkBounds, TermGap,
+};
+pub use simulation::command::read_funding_history::Command as FundingRequest;
+pub use simulation::entity::funding_history::{
+    FundingEstimate, FundingHistory, FundingPageEvidence, SettledFunding,
+};
+pub use simulation::entity::trading_terms::{
+    EvidenceKind, FeeRates, FundingInterval, RiskSchedule, TermVersion, TradingTerms,
+};

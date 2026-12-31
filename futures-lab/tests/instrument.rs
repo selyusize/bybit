@@ -126,6 +126,15 @@ async fn btc_and_eth_preserve_exact_values_and_raw_receipts() {
             result.ticker.estimated_funding_rate,
             "-0.0001".parse::<Decimal>().unwrap()
         );
+        let forecast = futures_lab::FundingEstimate::from_snapshot(&result);
+        assert_eq!(forecast.symbol, symbol);
+        assert_eq!(
+            forecast.estimated_rate,
+            result.ticker.estimated_funding_rate
+        );
+        assert_eq!(forecast.settlement_ms, result.ticker.next_funding_time_ms);
+        assert_eq!(forecast.receipt, result.ticker_stamp.receipt);
+
         assert_eq!(
             result.tiers[0].maintenance_margin_percent,
             "0.5".parse::<Decimal>().unwrap()

@@ -14,6 +14,42 @@ pub(super) struct HistoryBounds {
     pub attempt: u8,
 }
 
+#[derive(Clone, Copy, Serialize)]
+pub(super) struct FundingBounds {
+    pub start_ms: u64,
+    pub end_exclusive_ms: u64,
+    pub end_inclusive_ms: u64,
+    pub limit: u16,
+    pub attempt: u8,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RequestBounds {
+    Candle(HistoryBounds),
+    Funding(FundingBounds),
+}
+
+impl RequestBounds {
+    pub(super) fn version(self) -> u8 {
+        match self {
+            Self::Candle(_) => 2,
+            Self::Funding(_) => 3,
+        }
+    }
+    pub(super) fn candle(self) -> Option<HistoryBounds> {
+        match self {
+            Self::Candle(bounds) => Some(bounds),
+            Self::Funding(_) => None,
+        }
+    }
+    pub(super) fn funding(self) -> Option<FundingBounds> {
+        match self {
+            Self::Funding(bounds) => Some(bounds),
+            Self::Candle(_) => None,
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct Receipt<'a> {
     pub version: u8,
@@ -26,6 +62,8 @@ pub(crate) struct Receipt<'a> {
     pub requested_at_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) history: Option<HistoryBounds>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) funding: Option<FundingBounds>,
     pub received_at_ms: u64,
     pub complete: bool,
     pub body_sha256: String,

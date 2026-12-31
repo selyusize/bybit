@@ -1,4 +1,8 @@
-use super::{receipt::HistoryBounds, source::PublicSource, wire::Envelope};
+use super::{
+    receipt::{HistoryBounds, RequestBounds},
+    source::PublicSource,
+    wire::Envelope,
+};
 use crate::{
     Error,
     simulation::{
@@ -55,7 +59,7 @@ fn decode_bar(row: &[String], kind: CandleKind) -> Result<PageBar, Error> {
     })
 }
 
-fn retryable(error: &Error) -> bool {
+pub(super) fn retryable(error: &Error) -> bool {
     matches!(
         error,
         Error::MarketTransport | Error::MarketHttp(500..=599) | Error::MarketApi(10000 | 10016)
@@ -88,14 +92,14 @@ impl<C: Fn() -> u64 + Send + Sync> PublicSource<'_, C> {
                     ("end", &end),
                     ("limit", &limit),
                 ],
-                Some(HistoryBounds {
+                Some(RequestBounds::Candle(HistoryBounds {
                     interval_minutes: query.interval.minutes(),
                     start_ms: query.start_ms,
                     end_exclusive_ms: query.end_exclusive_ms,
                     end_inclusive_ms: inclusive_end,
                     limit: query.limit,
                     attempt,
-                }),
+                })),
             )
             .await?;
         let envelope: Envelope =

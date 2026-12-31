@@ -1,5 +1,5 @@
 use super::{
-    receipt::{HistoryBounds, Receipt, digest, record},
+    receipt::{Receipt, RequestBounds, digest, record},
     wire::{Envelope, List, RiskWire, SpecWire, TickerWire},
 };
 use crate::{
@@ -90,7 +90,7 @@ impl<'a, C: Fn() -> u64 + Send + Sync> PublicSource<'a, C> {
         endpoint: &str,
         symbol: &str,
         query: &[(&str, &str)],
-        history: Option<HistoryBounds>,
+        history: Option<RequestBounds>,
     ) -> Result<RawResponse, Error> {
         let url = self
             .origin
@@ -106,14 +106,15 @@ impl<'a, C: Fn() -> u64 + Send + Sync> PublicSource<'a, C> {
                     record(
                         self.archive_dir,
                         &Receipt {
-                            version: 2,
+                            version: history.map_or(1, RequestBounds::version),
                             endpoint,
                             category: "linear",
                             symbol,
                             origin: self.origin.as_str(),
                             status: None,
                             requested_at_ms,
-                            history,
+                            history: history.and_then(RequestBounds::candle),
+                            funding: history.and_then(RequestBounds::funding),
                             received_at_ms,
                             complete: false,
                             body_sha256: digest(&[]),
@@ -152,14 +153,15 @@ impl<'a, C: Fn() -> u64 + Send + Sync> PublicSource<'a, C> {
         let receipt = record(
             self.archive_dir,
             &Receipt {
-                version: if history.is_some() { 2 } else { 1 },
+                version: history.map_or(1, RequestBounds::version),
                 endpoint,
                 category: "linear",
                 symbol,
                 origin: self.origin.as_str(),
                 status: Some(status.as_u16()),
                 requested_at_ms,
-                history,
+                history: history.and_then(RequestBounds::candle),
+                funding: history.and_then(RequestBounds::funding),
                 received_at_ms,
                 complete,
                 body_sha256: raw_sha256.clone(),

@@ -52,6 +52,12 @@ pub enum Error {
     HistoryGap(&'static str, u64),
     #[error("Конфликт тела свечи {0} с начала {1} UTC ms")]
     HistoryConflict(&'static str, u64),
+    #[error("Некорректная история расчётных ставок funding")]
+    InvalidFundingHistory,
+    #[error("Некорректная версия исторических условий")]
+    InvalidTerms,
+    #[error("Некорректный диапазон отчёта пригодности или входные данные")]
+    InvalidAssessment,
     #[error("Некорректный сценарий первичного расчёта количества")]
     InvalidSizingScenario,
 }

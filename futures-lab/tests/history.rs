@@ -554,3 +554,691 @@ async fn no_response_has_a_receipt_for_each_attempt() {
         assert_eq!(r["body"], json!([]));
     }
 }
+
+const DAY: u64 = 24 * HOUR;
+const HISTORY_NOW: u64 = START + 2 * DAY;
+
+fn funding_response(start: u64, end: u64, limit: u16, rows: &[(u64, &str)]) -> Reply {
+    let list:Vec<_>=rows.iter().map(|(at,rate)|json!({"symbol":"BTCUSDT","fundingRate":rate,"fundingRateTimestamp":at.to_string()})).collect();
+    Reply {
+        path: format!(
+            "/v5/market/funding/history?category=linear&symbol=BTCUSDT&startTime={start}&endTime={}&limit={limit}",
+            end - 1
+        ),
+        status: 200,
+        body:
+            json!({"retCode":0,"time":HISTORY_NOW-100,"result":{"category":"linear","list":list}})
+                .to_string(),
+    }
+}
+
+#[tokio::test]
+async fn estimated_rate_is_not_settlement() {
+    use futures_lab::{
+        AssessmentRequest, EvidenceKind, FundingEstimate, FundingInterval, FundingRequest,
+        TermVersion, TradingTerms, assess_history, read_funding_history,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (url, server) = serve(vec![funding_response(START, START + DAY, 200, &[])]);
+    let funding = read_funding_history(
+        &url,
+        dir.path(),
+        FundingRequest {
+            symbol: "BTCUSDT",
+            start_ms: START,
+            end_ms: START + DAY,
+            page_size: 200,
+        },
+        || HISTORY_NOW,
+    )
+    .await
+    .unwrap();
+    server.join().unwrap();
+    let mut terms = TradingTerms::new("BTCUSDT").unwrap();
+    terms
+        .append_interval(TermVersion {
+            revision: 1,
+            effective_from_ms: START,
+            effective_until_ms: START + DAY,
+            available_at_ms: START - 1,
+            source_ref: "fixture:interval".into(),
+            evidence: EvidenceKind::Historical,
+            value: FundingInterval {
+                minutes: 480,
+                anchor_ms: START,
+            },
+        })
+        .unwrap();
+    let estimates = [FundingEstimate {
+        symbol: "BTCUSDT".into(),
+        settlement_ms: START + 8 * HOUR,
+        estimated_rate: Decimal::new(1, 4),
+        available_at_ms: START + HOUR,
+        receipt: "forecast".into(),
+    }];
+    let report = assess_history(AssessmentRequest {
+        start_ms: START,
+        end_ms: START + DAY,
+        as_of_ms: HISTORY_NOW,
+        interval: CandleInterval::Hour,
+        candles: None,
+        funding: Some(&funding),
+        terms: &terms,
+        estimates: &estimates,
+    })
+    .unwrap();
+    let day = &report.days[0];
+    assert_eq!(day.estimates_seen, 1);
+    assert_eq!(day.settled_seen, 0);
+    assert_eq!(
+        day.missing_settlements,
+        vec![START, START + 8 * HOUR, START + 16 * HOUR]
+    );
+    assert_eq!(day.fee_missing_ms, DAY);
+    assert!(!day.screening_ready);
+}
+
+#[tokio::test]
+async fn saturated_funding_pages_split_and_preserve_unique_settlements() {
+    use futures_lab::{FundingRequest, read_funding_history};
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let replies = vec![
+        funding_response(
+            START,
+            START + DAY,
+            2,
+            &[(START + 16 * HOUR, "-0.0002"), (START + 8 * HOUR, "0.0001")],
+        ),
+        funding_response(
+            START + 12 * HOUR,
+            START + DAY,
+            2,
+            &[(START + 16 * HOUR, "-0.0002")],
+        ),
+        funding_response(
+            START,
+            START + 12 * HOUR,
+            2,
+            &[(START + 8 * HOUR, "0.0001"), (START, "0")],
+        ),
+        funding_response(
+            START + 6 * HOUR,
+            START + 12 * HOUR,
+            2,
+            &[(START + 8 * HOUR, "0.0001")],
+        ),
+        funding_response(START, START + 6 * HOUR, 2, &[(START, "0")]),
+    ];
+    let raw: Vec<_> = replies.iter().map(|r| r.body.clone()).collect();
+    let (url, server) = serve(replies);
+    let history = read_funding_history(
+        &url,
+        dir.path(),
+        FundingRequest {
+            symbol: "BTCUSDT",
+            start_ms: START,
+            end_ms: START + DAY,
+            page_size: 2,
+        },
+        || HISTORY_NOW,
+    )
+    .await
+    .unwrap();
+    server.join().unwrap();
+    assert_eq!(
+        history
+            .records
+            .iter()
+            .map(|r| r.settlement_ms)
+            .collect::<Vec<_>>(),
+        vec![START, START + 8 * HOUR, START + 16 * HOUR]
+    );
+    assert_eq!(history.records[0].settled_rate, Decimal::ZERO);
+    assert_eq!(history.records[2].settled_rate, Decimal::new(-2, 4));
+    assert_eq!(history.records[2].available_at_ms, HISTORY_NOW);
+    assert_eq!(history.pages.iter().filter(|p| p.saturated).count(), 2);
+    assert_eq!(history.pages.iter().filter(|p| !p.saturated).count(), 3);
+    for (i, p) in history.pages.iter().enumerate() {
+        let receipt: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join(&p.stamp.receipt)).unwrap())
+                .unwrap();
+        let body: Vec<u8> = serde_json::from_value(receipt["body"].clone()).unwrap();
+        assert_eq!(body, raw[i].as_bytes());
+        assert_eq!(p.stamp.raw_sha256, hex::encode(Sha256::digest(&body)));
+        assert_eq!(receipt["version"], 3);
+        assert!(receipt.get("history").is_none());
+        assert_eq!(receipt["funding"]["start_ms"], p.start_ms);
+        assert_eq!(receipt["funding"]["end_exclusive_ms"], p.end_exclusive_ms);
+        assert_eq!(
+            receipt["funding"]["end_inclusive_ms"],
+            p.end_exclusive_ms - 1
+        );
+        assert_eq!(receipt["funding"]["attempt"], 1);
+    }
+}
+
+#[tokio::test]
+async fn conflicting_or_disappearing_saturated_row_is_not_accepted() {
+    use futures_lab::{FundingRequest, read_funding_history};
+    for changed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut right = vec![];
+        if changed {
+            right.push((START + 16 * HOUR, "0.0009"));
+        }
+        let (url, server) = serve(
+            vec![
+                funding_response(
+                    START,
+                    START + DAY,
+                    2,
+                    &[(START + 16 * HOUR, "0.0002"), (START + 8 * HOUR, "0.0001")],
+                ),
+                funding_response(START + 12 * HOUR, START + DAY, 2, &right),
+            ]
+            .into_iter()
+            .chain(if changed {
+                vec![]
+            } else {
+                vec![funding_response(
+                    START,
+                    START + 12 * HOUR,
+                    2,
+                    &[(START + 8 * HOUR, "0.0001")],
+                )]
+            })
+            .collect(),
+        );
+        let result = read_funding_history(
+            &url,
+            dir.path(),
+            FundingRequest {
+                symbol: "BTCUSDT",
+                start_ms: START,
+                end_ms: START + DAY,
+                page_size: 2,
+            },
+            || HISTORY_NOW,
+        )
+        .await;
+        server.join().unwrap();
+        if changed {
+            assert!(
+                matches!(result,Err(Error::HistoryConflict("funding",at)) if at==START+16*HOUR)
+            );
+        } else {
+            assert!(
+                matches!(result,Err(Error::HistoryGap("funding_page",at)) if at==START+16*HOUR)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn estimated_payload_or_out_of_window_funding_never_accepted() {
+    use futures_lab::{FundingRequest, read_funding_history};
+    for case in 0..4 {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = funding_response(START, START + DAY, 200, &[(START + HOUR, "0.0001")]);
+        let mut body: Value = serde_json::from_str(&r.body).unwrap();
+        match case {
+            0 => {
+                body["result"]["list"][0] = json!({"symbol":"BTCUSDT","estimatedFundingRate":"0.0001","nextFundingTime":(START+HOUR).to_string()})
+            }
+            1 => body["result"]["list"][0]["symbol"] = json!("ETHUSDT"),
+            2 => {
+                body["result"]["list"][0]["fundingRateTimestamp"] = json!((START + DAY).to_string())
+            }
+            _ => body["result"]["list"][0]["fundingRate"] = json!("1"),
+        }
+        r.body = body.to_string();
+        let (url, server) = serve(vec![r]);
+        let result = read_funding_history(
+            &url,
+            dir.path(),
+            FundingRequest {
+                symbol: "BTCUSDT",
+                start_ms: START,
+                end_ms: START + DAY,
+                page_size: 200,
+            },
+            || HISTORY_NOW,
+        )
+        .await;
+        server.join().unwrap();
+        assert!(matches!(
+            result,
+            Err(Error::InvalidFundingHistory | Error::MarketDecode)
+        ));
+        assert_eq!(receipts(dir.path()).len(), 1);
+    }
+}
+
+fn term<T>(
+    revision: u64,
+    from: u64,
+    until: u64,
+    available: u64,
+    value: T,
+) -> futures_lab::TermVersion<T> {
+    futures_lab::TermVersion {
+        revision,
+        effective_from_ms: from,
+        effective_until_ms: until,
+        available_at_ms: available,
+        source_ref: format!("fixture:term-{revision}"),
+        evidence: futures_lab::EvidenceKind::Historical,
+        value,
+    }
+}
+
+fn fee(rate: Decimal) -> futures_lab::FeeRates {
+    futures_lab::FeeRates {
+        maker_rate: Decimal::new(1, 4),
+        taker_rate: rate,
+    }
+}
+
+fn risk() -> futures_lab::RiskSchedule {
+    futures_lab::RiskSchedule {
+        tiers: vec![futures_lab::RiskTier {
+            id: 1,
+            symbol: "BTCUSDT".into(),
+            limit_notional: Decimal::from(300_000),
+            maintenance_margin_percent: Decimal::new(5, 1),
+            initial_margin_percent: Decimal::ONE,
+            lowest: true,
+            max_leverage: Decimal::from(100),
+            maintenance_margin_deduction: Decimal::ZERO,
+        }],
+    }
+}
+
+fn complete_terms() -> futures_lab::TradingTerms {
+    use futures_lab::{FundingInterval, TradingTerms};
+    let mut terms = TradingTerms::new("BTCUSDT").unwrap();
+    terms
+        .append_fee(term(
+            1,
+            START,
+            START + DAY,
+            START - 1,
+            fee(Decimal::new(55, 5)),
+        ))
+        .unwrap();
+    terms
+        .append_tier(term(1, START, START + DAY, START - 1, risk()))
+        .unwrap();
+    terms
+        .append_interval(term(
+            1,
+            START,
+            START + 12 * HOUR,
+            START - 1,
+            FundingInterval {
+                minutes: 480,
+                anchor_ms: START,
+            },
+        ))
+        .unwrap();
+    terms
+        .append_interval(term(
+            2,
+            START + 12 * HOUR,
+            START + DAY,
+            START - 1,
+            FundingInterval {
+                minutes: 240,
+                anchor_ms: START + 12 * HOUR,
+            },
+        ))
+        .unwrap();
+    terms
+}
+
+async fn complete_market_day(path: &Path) -> futures_lab::HistoryReport {
+    let start = START - HOUR;
+    let end = START + DAY;
+    let reply = |mark: bool| {
+        let mut rows: Vec<_> = (0..25).rev().map(|n| bar(start + n * HOUR, mark)).collect();
+        if mark {
+            rows[24][2] = json!("106");
+            rows[24][3] = json!("95");
+        }
+        Reply{
+            path:target(mark,"BTCUSDT",60,start,end,25),status:200,
+            body:json!({"retCode":0,"time":HISTORY_NOW-100,"result":{"category":"linear","symbol":"BTCUSDT","list":rows}}).to_string(),
+        }
+    };
+    let (url, server) = serve(vec![reply(false), reply(true)]);
+    let result = read_history(
+        &url,
+        path,
+        HistoryRequest {
+            symbol: "BTCUSDT",
+            interval: CandleInterval::Hour,
+            start_ms: start,
+            end_ms: end,
+            page_size: 100,
+        },
+        || HISTORY_NOW,
+    )
+    .await
+    .unwrap();
+    server.join().unwrap();
+    result
+}
+
+async fn complete_funding_day(path: &Path) -> futures_lab::FundingHistory {
+    use futures_lab::{FundingRequest, read_funding_history};
+    let rates = vec![
+        (START + 20 * HOUR, "0.0001"),
+        (START + 16 * HOUR, "-0.0002"),
+        (START + 12 * HOUR, "0"),
+        (START + 8 * HOUR, "0.0001"),
+        (START, "0.0001"),
+    ];
+    let (url, server) = serve(vec![funding_response(START, START + DAY, 200, &rates)]);
+    let result = read_funding_history(
+        &url,
+        path,
+        FundingRequest {
+            symbol: "BTCUSDT",
+            start_ms: START,
+            end_ms: START + DAY,
+            page_size: 200,
+        },
+        || HISTORY_NOW,
+    )
+    .await
+    .unwrap();
+    server.join().unwrap();
+    result
+}
+
+#[tokio::test]
+async fn interval_change_day_coverage_and_mark_bounds() {
+    use futures_lab::{AssessmentRequest, assess_history};
+    let dir = tempfile::tempdir().unwrap();
+    let mut market = complete_market_day(dir.path()).await;
+    let funding = complete_funding_day(dir.path()).await;
+    let terms = complete_terms();
+    let req = |candles: &futures_lab::HistoryReport| {
+        assess_history(AssessmentRequest {
+            start_ms: START,
+            end_ms: START + DAY,
+            as_of_ms: HISTORY_NOW,
+            interval: CandleInterval::Hour,
+            candles: Some(candles),
+            funding: Some(&funding),
+            terms: &terms,
+            estimates: &[],
+        })
+        .unwrap()
+    };
+    let result = req(&market);
+    let day = &result.days[0];
+    assert_eq!(day.interval_revisions, vec![1, 2]);
+    assert_eq!(day.settled_seen, 5);
+    assert!(day.missing_settlements.is_empty());
+    assert!(day.unexpected_settlements.is_empty());
+    assert!(!day.funding_coverage_missing);
+    assert!(day.screening_ready && day.terms_point_in_time_ready);
+    assert!(!day.execution_ready);
+    assert_eq!(day.mark_bounds.len(), 5);
+    assert_eq!(day.mark_bounds[0].lower, Decimal::from(95));
+    assert_eq!(day.mark_bounds[0].upper, Decimal::from(106));
+    assert_eq!(day.mark_bounds[0].receipts.len(), 2);
+    market.mark.retain(|b| b.start_ms != START + 12 * HOUR);
+    let broken = req(&market);
+    assert_eq!(broken.days[0].missing_mark_bars, vec![START + 12 * HOUR]);
+    assert!(
+        broken.days[0]
+            .missing_settlement_mark
+            .contains(&(START + 12 * HOUR))
+    );
+    assert!(!broken.days[0].screening_ready);
+}
+
+#[tokio::test]
+async fn late_fee_correction_does_not_change_earlier_as_of_report() {
+    use futures_lab::{AssessmentRequest, assess_history};
+    let dir = tempfile::tempdir().unwrap();
+    let market = complete_market_day(dir.path()).await;
+    let funding = complete_funding_day(dir.path()).await;
+    let mut terms = complete_terms();
+    let report = |terms: &futures_lab::TradingTerms, as_of: u64| {
+        assess_history(AssessmentRequest {
+            start_ms: START,
+            end_ms: START + DAY,
+            as_of_ms: as_of,
+            interval: CandleInterval::Hour,
+            candles: Some(&market),
+            funding: Some(&funding),
+            terms,
+            estimates: &[],
+        })
+        .unwrap()
+    };
+    let before = serde_json::to_value(report(&terms, HISTORY_NOW)).unwrap();
+    terms
+        .append_fee(term(
+            2,
+            START,
+            START + DAY,
+            HISTORY_NOW + 1,
+            fee(Decimal::new(1, 3)),
+        ))
+        .unwrap();
+    assert_eq!(terms.fee_at(START, HISTORY_NOW).unwrap().revision, 1);
+    assert_eq!(terms.fee_at(START, HISTORY_NOW + 1).unwrap().revision, 2);
+    assert_eq!(
+        serde_json::to_value(report(&terms, HISTORY_NOW)).unwrap(),
+        before
+    );
+    let later = report(&terms, HISTORY_NOW + 1);
+    assert_eq!(later.days[0].fee_revisions, vec![2]);
+    assert_eq!(later.days[0].late_terms_ms, DAY);
+    assert!(!later.days[0].terms_point_in_time_ready);
+    assert!(later.days[0].screening_ready);
+    assert!(!later.days[0].execution_ready);
+}
+
+#[tokio::test]
+async fn second_day_gaps_are_explicit_and_current_tariff_is_not_history() {
+    use futures_lab::{AssessmentRequest, EvidenceKind, assess_history};
+    let dir = tempfile::tempdir().unwrap();
+    let market = complete_market_day(dir.path()).await;
+    let funding = complete_funding_day(dir.path()).await;
+    let mut terms = complete_terms();
+    let mut now = term(
+        2,
+        START + DAY,
+        START + 2 * DAY,
+        HISTORY_NOW,
+        fee(Decimal::new(55, 5)),
+    );
+    now.evidence = EvidenceKind::CurrentSnapshot;
+    terms.append_fee(now).unwrap();
+    let result = assess_history(AssessmentRequest {
+        start_ms: START,
+        end_ms: START + 2 * DAY,
+        as_of_ms: HISTORY_NOW,
+        interval: CandleInterval::Hour,
+        candles: Some(&market),
+        funding: Some(&funding),
+        terms: &terms,
+        estimates: &[],
+    })
+    .unwrap();
+    assert!(result.days[0].screening_ready);
+    let day = &result.days[1];
+    assert_eq!(day.missing_contract_bars.len(), 24);
+    assert_eq!(day.missing_mark_bars.len(), 24);
+    assert!(day.funding_coverage_missing);
+    assert_eq!(day.fee_missing_ms, DAY);
+    assert_eq!(day.tier_missing_ms, DAY);
+    assert_eq!(day.interval_missing_ms, DAY);
+    assert!(day.term_gaps.iter().any(|g| g.kind == "fee"
+        && g.reason == "not_historical"
+        && g.start_ms == START + DAY
+        && g.end_exclusive_ms == START + 2 * DAY));
+    assert!(!day.screening_ready);
+}
+
+#[test]
+fn term_series_rejects_rewrites_regressing_publication_and_invalid_risk() {
+    use futures_lab::{FundingInterval, TradingTerms};
+    let mut terms = TradingTerms::new("BTCUSDT").unwrap();
+    terms
+        .append_fee(term(1, START, START + DAY, START, fee(Decimal::new(1, 3))))
+        .unwrap();
+    assert!(
+        terms
+            .append_fee(term(
+                1,
+                START,
+                START + DAY,
+                START + 1,
+                fee(Decimal::new(2, 3))
+            ))
+            .is_err()
+    );
+    assert!(
+        terms
+            .append_fee(term(
+                2,
+                START,
+                START + DAY,
+                START - 1,
+                fee(Decimal::new(2, 3))
+            ))
+            .is_err()
+    );
+    assert!(
+        terms
+            .append_fee(term(
+                2,
+                START,
+                START + DAY,
+                START + 1,
+                fee(Decimal::new(-1, 3))
+            ))
+            .is_err()
+    );
+    let mut invalid = risk();
+    invalid.tiers[0].maintenance_margin_percent = Decimal::from(2);
+    assert!(
+        terms
+            .append_tier(term(1, START, START + DAY, START, invalid))
+            .is_err()
+    );
+    terms
+        .append_tier(term(1, START, START + DAY, START, risk()))
+        .unwrap();
+    assert!(
+        terms
+            .append_interval(term(
+                1,
+                START,
+                START + DAY,
+                START,
+                FundingInterval {
+                    minutes: 0,
+                    anchor_ms: START
+                }
+            ))
+            .is_err()
+    );
+    assert_eq!(terms.fee_at(START, START + 1).unwrap().revision, 1);
+    assert!(terms.fee_at(START, START - 1).is_none());
+    assert!(terms.fee_at(START + DAY, START + DAY).is_none());
+}
+
+#[tokio::test]
+async fn missing_or_unexpected_settlement_and_tampered_funding_page_are_visible() {
+    use futures_lab::{AssessmentRequest, FundingRequest, assess_history, read_funding_history};
+    let dir = tempfile::tempdir().unwrap();
+    let terms = complete_terms();
+    let rows = [
+        (START, "0"),
+        (START + 8 * HOUR, "0.0001"),
+        (START + 13 * HOUR, "0.0001"),
+        (START + 16 * HOUR, "0.0001"),
+        (START + 20 * HOUR, "0.0001"),
+    ];
+    let (url, server) = serve(vec![funding_response(START, START + DAY, 200, &rows)]);
+    let mut funding = read_funding_history(
+        &url,
+        dir.path(),
+        FundingRequest {
+            symbol: "BTCUSDT",
+            start_ms: START,
+            end_ms: START + DAY,
+            page_size: 200,
+        },
+        || HISTORY_NOW,
+    )
+    .await
+    .unwrap();
+    server.join().unwrap();
+    let report = |history: &futures_lab::FundingHistory| {
+        assess_history(AssessmentRequest {
+            start_ms: START,
+            end_ms: START + DAY,
+            as_of_ms: HISTORY_NOW,
+            interval: CandleInterval::Hour,
+            candles: None,
+            funding: Some(history),
+            terms: &terms,
+            estimates: &[],
+        })
+    };
+    let outcome = report(&funding).unwrap();
+    assert_eq!(outcome.days[0].missing_settlements, vec![START + 12 * HOUR]);
+    assert_eq!(
+        outcome.days[0].unexpected_settlements,
+        vec![START + 13 * HOUR]
+    );
+    funding.pages[0].rows = 4;
+    assert!(matches!(report(&funding), Err(Error::InvalidAssessment)));
+}
+
+#[tokio::test]
+async fn funding_retry_receipts_and_explicit_restrictions() {
+    use futures_lab::{FundingRequest, read_funding_history};
+    let dir = tempfile::tempdir().unwrap();
+    let mut fail = funding_response(START, START + DAY, 200, &[]);
+    fail.status = 503;
+    fail.body = "temporary".into();
+    let (url, server) = serve(vec![
+        fail,
+        funding_response(START, START + DAY, 200, &[(START, "-0.0001")]),
+    ]);
+    let req = FundingRequest {
+        symbol: "BTCUSDT",
+        start_ms: START,
+        end_ms: START + DAY,
+        page_size: 200,
+    };
+    let result = read_funding_history(&url, dir.path(), req, || HISTORY_NOW)
+        .await
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(result.records[0].settled_rate, Decimal::new(-1, 4));
+    let mut raw = receipts(dir.path());
+    raw.sort_by_key(|r| r["funding"]["attempt"].as_u64().unwrap());
+    assert_eq!(raw.len(), 2);
+    assert_eq!(raw[0]["status"], 503);
+    assert_eq!(raw[1]["funding"]["attempt"], 2);
+    assert_eq!(raw[1]["version"], 3);
+    let dir = tempfile::tempdir().unwrap();
+    let mut forbidden = funding_response(START, START + DAY, 200, &[]);
+    forbidden.status = 403;
+    let (url, server) = serve(vec![forbidden]);
+    let result = read_funding_history(&url, dir.path(), req, || HISTORY_NOW).await;
+    server.join().unwrap();
+    assert!(matches!(result, Err(Error::MarketHttp(403))));
+    assert_eq!(receipts(dir.path()).len(), 1);
+}

@@ -72,3 +72,22 @@ pub async fn read_history(
     let source = PublicSource::new(origin, archive_dir, clock)?;
     Handler::new(source).handle(request).await
 }
+
+pub async fn read_funding_history(
+    origin: &str,
+    archive_dir: &std::path::Path,
+    request: crate::FundingRequest<'_>,
+    clock: impl Fn() -> u64 + Send + Sync,
+) -> Result<crate::FundingHistory, Error> {
+    use crate::{
+        infrastructure::bybit::PublicSource, simulation::command::read_funding_history::Handler,
+    };
+    let source = PublicSource::new(origin, archive_dir, clock)?;
+    Handler::new(source).handle(request).await
+}
+
+pub fn assess_history(
+    request: crate::AssessmentRequest<'_>,
+) -> Result<crate::HistoryAssessment, Error> {
+    crate::simulation::command::assess_history::Handler.handle(request)
+}
