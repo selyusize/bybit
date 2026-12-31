@@ -1,0 +1,4 @@
+# Явный локальный профиль W01. Не совмещать с compose.research.yaml или compose.hybrid.yaml.
+services:
+  whales:
+    command: ["record-rotating"]
