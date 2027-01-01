@@ -41,6 +41,7 @@ pub enum CliReport {
     Goal(Report),
     Sizing(crate::SizingReport),
     Screen(crate::ScreenJournalSeal),
+    Weekly(Box<crate::ScreenWeeklyReport>),
 }
 
 pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> Result<CliReport, Error> {
@@ -49,7 +50,7 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> Result<CliReport, Er
         infrastructure::{screen_journal, screen_scenario_file, sizing_scenario_file},
         simulation::{
             command::{calculate_sizing, run_screen},
-            query::{read_screen_scenario, read_sizing_scenario},
+            query::{read_screen_scenario, read_sizing_scenario, read_weekly_report},
         },
     };
     let args: Vec<_> = args.into_iter().collect();
@@ -77,6 +78,13 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> Result<CliReport, Er
                     journal,
                 })
                 .map(CliReport::Screen)
+        }
+        [mode, path] if mode == "report" => {
+            read_weekly_report::Fetcher::new(screen_journal::LocalReportSource)
+                .fetch(read_weekly_report::Query {
+                    path: std::path::Path::new(path),
+                })
+                .map(|report| CliReport::Weekly(Box::new(report)))
         }
         [mode, path] if mode == "verify-screen" => {
             screen_journal::verify(std::path::Path::new(path)).map(CliReport::Screen)

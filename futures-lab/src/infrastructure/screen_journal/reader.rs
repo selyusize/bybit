@@ -19,7 +19,7 @@ use std::{
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Record {
+pub(super) enum Record {
     Header {
         format: String,
         archive: Value,
@@ -205,6 +205,13 @@ fn check_resolution(check: &mut Check, report: &Value) -> Result<(), Error> {
 }
 
 pub(crate) fn verify(path: &Path) -> Result<ScreenJournalSeal, Error> {
+    verify_with(path, |_| Ok(()))
+}
+
+pub(super) fn verify_with(
+    path: &Path,
+    mut visit: impl FnMut(&Record) -> Result<(), Error>,
+) -> Result<ScreenJournalSeal, Error> {
     let file = File::open(path).map_err(|_| Error::ScreenJournalStorage)?;
     let meta = file.metadata().map_err(|_| Error::ScreenJournalStorage)?;
     if !meta.is_file() || meta.len() > MAX_JOURNAL_BYTES {
@@ -233,22 +240,20 @@ pub(crate) fn verify(path: &Path) -> Result<ScreenJournalSeal, Error> {
             .ok_or(Error::ScreenJournalLimit)?;
         let record: Record =
             serde_json::from_slice(&line).map_err(|_| Error::ScreenJournalIntegrity)?;
-        match record {
+        match &record {
             Record::Header {
                 format,
                 archive,
                 scenario,
             } if check.is_none() => {
-                check = Some(start_check(&format, &archive, &scenario)?);
+                check = Some(start_check(format, archive, scenario)?);
             }
-            Record::Observation { report } => check_observation(
-                check.as_mut().ok_or(Error::ScreenJournalIntegrity)?,
-                &report,
-            )?,
-            Record::Resolution { report } => check_resolution(
-                check.as_mut().ok_or(Error::ScreenJournalIntegrity)?,
-                &report,
-            )?,
+            Record::Observation { report } => {
+                check_observation(check.as_mut().ok_or(Error::ScreenJournalIntegrity)?, report)?
+            }
+            Record::Resolution { report } => {
+                check_resolution(check.as_mut().ok_or(Error::ScreenJournalIntegrity)?, report)?
+            }
             Record::Seal {
                 summary,
                 prefix_sha256,
@@ -261,8 +266,8 @@ pub(crate) fn verify(path: &Path) -> Result<ScreenJournalSeal, Error> {
                     check.summary.entry_pending_at_end = true;
                 }
                 if check.next_start != check.end
-                    || summary != check.summary
-                    || prefix_sha256 != hex::encode(digest.finalize())
+                    || *summary != check.summary
+                    || *prefix_sha256 != hex::encode(digest.finalize())
                     || !source
                         .fill_buf()
                         .map_err(|_| Error::ScreenJournalStorage)?
@@ -272,12 +277,13 @@ pub(crate) fn verify(path: &Path) -> Result<ScreenJournalSeal, Error> {
                 }
                 return Ok(ScreenJournalSeal {
                     kind: ScreenSealKind::Seal,
-                    summary,
-                    prefix_sha256,
+                    summary: summary.clone(),
+                    prefix_sha256: prefix_sha256.clone(),
                 });
             }
             _ => return Err(Error::ScreenJournalIntegrity),
         }
+        visit(&record)?;
         digest.update(&line);
     }
 }

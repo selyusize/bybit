@@ -1,7 +1,7 @@
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(
-        "Использование: futures-lab goal|sizing SCENARIO_JSON; screen DATASET_ROOT SCENARIO_JSON JOURNAL_NDJSON; verify-screen JOURNAL_NDJSON"
+        "Использование: futures-lab goal|sizing SCENARIO_JSON; screen DATASET_ROOT SCENARIO_JSON JOURNAL_NDJSON; verify-screen|report JOURNAL_NDJSON"
     )]
     Usage,
     #[error("Не удалось прочитать файл сценария")]
