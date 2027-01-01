@@ -82,3 +82,7 @@ pub use finance::{
     ScreenArchiveFinancialMode, ScreenArchiveFinancialReport, ScreenArchiveFinancialScenario,
     ScreenArchiveFinancialValuation, ScreenArchiveFinancialVariant, ScreenArchiveMoneyRange,
 };
+
+mod outcome;
+
+pub use outcome::{ScreenArchiveOutcomeLane, ScreenArchiveOutcomePath, ScreenArchiveOutcomeReport};

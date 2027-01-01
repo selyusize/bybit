@@ -2,16 +2,17 @@ use super::{
     ScreenArchiveEntryReport, ScreenArchiveExitReport, ScreenArchiveExitScenario,
     ScreenArchiveFinancialReport, ScreenArchiveFinancialScenario, ScreenArchiveFundingClock,
     ScreenArchiveFundingReport, ScreenArchiveHeader, ScreenArchiveInput, ScreenArchiveMinuteClock,
-    ScreenArchiveReport, ScreenArchiveRequest, ScreenArchiveUnexpectedFunding, ScreenCosts,
-    ScreenEntryInput, ScreenEntryOutcome, ScreenEntryPriceModel, ScreenEntryScenario,
-    ScreenOpenPosition, ScreenSizingCandidate, ScreenSizingCapital, ScreenSizingDisposition,
-    ScreenSizingReport, ScreenSizingRequest,
+    ScreenArchiveOutcomeReport, ScreenArchiveReport, ScreenArchiveRequest,
+    ScreenArchiveUnexpectedFunding, ScreenCosts, ScreenEntryInput, ScreenEntryOutcome,
+    ScreenEntryPriceModel, ScreenEntryScenario, ScreenOpenPosition, ScreenSizingCandidate,
+    ScreenSizingCapital, ScreenSizingDisposition, ScreenSizingReport, ScreenSizingRequest,
     archive::ArchiveState,
     entry::EntryResolution,
     exit,
     finance::{ArchiveFinancialState, FinancialInput},
     funding::ArchiveFundingState,
     mark::{ArchiveMarkState, MarkSlice, ScreenArchiveMarkReport, hourly_candle},
+    outcome::ArchiveOutcomeState,
     screen::receipt,
     size,
 };
@@ -71,6 +72,8 @@ pub struct ScreenArchivePositionObservation {
     pub exit: Option<ScreenArchiveExitReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub financial: Option<ScreenArchiveFinancialReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<ScreenArchiveOutcomeReport>,
     pub pending: bool,
     pub position_unresolved: bool,
     pub confirmation_eligible: bool,
@@ -96,6 +99,7 @@ pub(crate) struct ArchivePositionState<'a> {
     mark: Option<ArchiveMarkState>,
     funding: Option<ArchiveFundingState>,
     financial: Option<ArchiveFinancialState>,
+    outcome: ArchiveOutcomeState,
 }
 
 fn flat_capital(account: &ScreenArchiveAccountScenario, decision: u64) -> ScreenSizingCapital {
@@ -198,6 +202,7 @@ impl<'a> ArchivePositionState<'a> {
             mark: None,
             funding: None,
             financial: None,
+            outcome: ArchiveOutcomeState::default(),
         })
     }
 
@@ -382,7 +387,7 @@ impl<'a> ArchivePositionState<'a> {
                 &self.archive,
             )?);
         }
-        Ok(ScreenArchivePositionObservation {
+        let mut observation = ScreenArchivePositionObservation {
             account: self.account.clone(),
             capital_assumption: CAPITAL_ASSUMPTION,
             model_version: "F1-screen-archive-position-candidate-assumed-v1",
@@ -397,10 +402,15 @@ impl<'a> ArchivePositionState<'a> {
             unexpected_funding,
             exit,
             financial,
+            outcome: None,
             pending: self.pending.is_some(),
             position_unresolved: self.open.is_some(),
             confirmation_eligible: false,
-        })
+        };
+        if let Some(open) = &self.open {
+            observation.outcome = Some(self.outcome.observe(open, &observation)?);
+        }
+        Ok(observation)
     }
 
     pub(crate) fn resolve(

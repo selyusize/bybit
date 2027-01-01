@@ -2650,6 +2650,15 @@ fn conditional_mark_profit_has_priority_for_f2_while_f1_can_exit_channel() {
     session.resolve(ASIGNAL + 400).unwrap();
     observe_archive_mark(&mut session, ASIGNAL, &terms);
     let row = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms);
+    let outcome = row.outcome.as_ref().unwrap();
+    assert_eq!(outcome.f1.paths.len(), 1);
+    assert_eq!(outcome.f2.paths.len(), 2);
+    assert_ne!(
+        outcome.f2.paths[0].path_order,
+        outcome.f2.paths[1].path_order
+    );
+    assert!(outcome.f2.funding_clock_missing);
+    assert!(outcome.f2.paths.iter().all(|p| p.conditional_pnl.is_none()));
     let mark = row.mark_path.unwrap();
     assert_eq!(mark.f1.status, ScreenArchiveMarkVariantStatus::NoTrigger);
     assert_eq!(
@@ -2766,6 +2775,13 @@ fn funding_boundary_uses_timed_exit_window_not_full_hour_and_no_second_exit() {
     session.resolve(ASIGNAL + 400).unwrap();
     observe_archive_mark(&mut session, ASIGNAL, &terms);
     let row = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms);
+    let outcome = row.outcome.as_ref().unwrap();
+    let first = &outcome.f1;
+    assert_eq!(first.paths.len(), 1);
+    assert!(first.funding_pending);
+    assert!(first.paths[0].conditional_pnl.is_none());
+    let first_cash = first.paths[0].fee_only_cash.clone().unwrap();
+    let prior = first.known_funding;
     let window = row.exit.unwrap().f1.action.unwrap().window;
     assert_eq!(window.reason, ScreenArchiveExitReason::Channel);
     assert_eq!(
@@ -2780,6 +2796,25 @@ fn funding_boundary_uses_timed_exit_window_not_full_hour_and_no_second_exit() {
         ScreenArchiveFundingExposure::BoundaryInclusionUnknown
     );
     assert_eq!(f.conditional_cash_range.as_ref().unwrap().maximum, d("0"));
+    let aggregate = next.outcome.as_ref().unwrap();
+    let lane = &aggregate.f1;
+    assert_eq!(lane.first_trigger, Some(window));
+    assert!(!lane.funding_pending);
+    assert_eq!(lane.paths[0].fee_only_cash.as_ref(), Some(&first_cash));
+    let range = f.conditional_cash_range.as_ref().unwrap();
+    assert_eq!(lane.known_funding.minimum, prior.minimum + range.minimum);
+    assert_eq!(lane.known_funding.maximum, prior.maximum + range.maximum);
+    let total = lane.paths[0].conditional_pnl.unwrap();
+    assert_eq!(
+        total.minimum,
+        first_cash.pnl_after_fees_before_funding + lane.known_funding.minimum
+    );
+    assert_eq!(
+        total.maximum,
+        first_cash.pnl_after_fees_before_funding + lane.known_funding.maximum
+    );
+    assert!(!aggregate.confirmation_eligible);
+    assert!(aggregate.position_unresolved);
     assert!(next.exit.unwrap().f1.action.is_none());
     assert!(next.position_unresolved);
 }
@@ -3091,4 +3126,174 @@ fn sampled_finance_accumulates_settlements_once_and_does_not_reset_day_after_gap
     );
     assert!(f.f1.sampled_peak.maximum >= peak.maximum);
     assert!(f.f1.unknown_valuation_seen);
+}
+
+#[test]
+fn first_conditional_outcome_keeps_alternative_mark_cash_separate_and_excludes_later_funding() {
+    use futures_lab::{
+        ScreenArchiveFundingClock, ScreenArchiveMinuteClock, ScreenTriggerReason,
+        create_screen_archive_funding_positions,
+    };
+    let (data, config, scenario) =
+        archive_mark_fixture(PositionSide::Long, MarkCase::FundingMinute);
+    let at = config.run_as_of_ms;
+    let (cost, spec, terms) = archive_position_inputs_with_interval(60);
+    let mut session = create_screen_archive_funding_positions(
+        &data,
+        config,
+        scenario,
+        account("100"),
+        Some(ScreenArchiveMinuteClock {
+            scenario_id: "minute".into(),
+            registered_at_ms: at,
+            mark_delay_ms: 100,
+        }),
+        ScreenArchiveFundingClock {
+            scenario_id: "settled".into(),
+            registered_at_ms: at,
+            rate_delay_ms: 100,
+        },
+    )
+    .unwrap();
+    assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+    let open = session.resolve(ASIGNAL + 400).unwrap();
+    let row = observe_archive_mark(&mut session, ASIGNAL, &terms);
+    let first = row.outcome.unwrap();
+    let lane = &first.f2;
+    assert_eq!(lane.paths.len(), 2);
+    assert_eq!(lane.paths[0].mark_reason, Some(ScreenTriggerReason::Profit));
+    assert_eq!(lane.paths[1].mark_reason, Some(ScreenTriggerReason::Stop));
+    assert_eq!(lane.included_settlements, 1);
+    assert_eq!(lane.unknown_settlements, 0);
+    assert!(!lane.funding_pending);
+    for path in &lane.paths {
+        let cash = path.fee_only_cash.as_ref().unwrap();
+        let range = path.conditional_pnl.unwrap();
+        assert_eq!(
+            cash.opening_fee,
+            open.sizing.selected.as_ref().unwrap().open_fee
+        );
+        assert_eq!(
+            range.minimum,
+            cash.pnl_after_fees_before_funding + lane.known_funding.minimum
+        );
+        assert_eq!(
+            range.maximum,
+            cash.pnl_after_fees_before_funding + lane.known_funding.maximum
+        );
+    }
+    assert!(
+        lane.paths[0].conditional_pnl.unwrap().minimum
+            > lane.paths[1].conditional_pnl.unwrap().maximum
+    );
+    let next = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms)
+        .outcome
+        .unwrap();
+    assert_eq!(next.f2.excluded_after_trigger, 1);
+    assert_eq!(next.f2.known_funding, lane.known_funding);
+    assert_eq!(next.f2.paths, lane.paths);
+    assert!(!next.schedule_verified);
+    assert!(!next.money_applied);
+    assert!(!next.confirmation_eligible);
+    assert!(next.position_unresolved);
+}
+
+#[test]
+fn first_conditional_outcome_never_fills_missing_rates_or_unscheduled_funding_with_zero() {
+    use futures_lab::{ScreenArchiveFundingClock, create_screen_archive_funding_positions};
+    for case in [MarkCase::FundingLate, MarkCase::FundingDelayed] {
+        let (data, config, scenario) = archive_mark_fixture(PositionSide::Long, case);
+        let at = config.run_as_of_ms;
+        let (cost, spec, terms) = archive_position_inputs_with_interval(60);
+        let mut session = create_screen_archive_funding_positions(
+            &data,
+            config,
+            scenario,
+            account("100"),
+            None,
+            ScreenArchiveFundingClock {
+                scenario_id: "settled".into(),
+                registered_at_ms: at,
+                rate_delay_ms: 100,
+            },
+        )
+        .unwrap();
+        assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+        session.resolve(ASIGNAL + 400).unwrap();
+        observe_archive_mark(&mut session, ASIGNAL, &terms);
+        observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms);
+        let row = observe_archive_mark(&mut session, ASIGNAL + 2 * HOUR, &terms);
+        let outcome = row.outcome.unwrap();
+        assert!(outcome.f1.first_trigger.is_some());
+        assert_eq!(outcome.f1.paths.len(), 2);
+        assert!(
+            outcome
+                .f1
+                .paths
+                .iter()
+                .all(|p| p.fee_only_cash.is_some() && p.conditional_pnl.is_none())
+        );
+        match case {
+            MarkCase::FundingLate => assert!(outcome.f1.unknown_settlements > 0),
+            MarkCase::FundingDelayed => assert_eq!(outcome.f1.unexpected_relevant, 1),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn financial_outcome_preserves_the_first_action_and_waits_for_the_funding_window() {
+    use futures_lab::{
+        ScreenArchiveExitPriceModel, ScreenArchiveExitReason, ScreenArchiveExitScenario,
+        ScreenArchiveFinancialMode, ScreenArchiveFinancialScenario, ScreenArchiveFundingClock,
+        create_screen_archive_financial_positions,
+    };
+    let (data, config, scenario) = archive_mark_fixture(PositionSide::Long, MarkCase::Financial);
+    let at = config.run_as_of_ms;
+    let (cost, spec, terms) = archive_position_inputs_with_interval(120);
+    let mode = ScreenArchiveFinancialMode {
+        minute_clock: None,
+        funding_clock: ScreenArchiveFundingClock {
+            scenario_id: "settled".into(),
+            registered_at_ms: at,
+            rate_delay_ms: 100,
+        },
+        exit_scenario: ScreenArchiveExitScenario {
+            source_ref: "reference".into(),
+            registered_at_ms: at,
+            price_model: ScreenArchiveExitPriceModel::ContractCloseReferenceProxy,
+        },
+        financial_scenario: ScreenArchiveFinancialScenario {
+            source_ref: "limits".into(),
+            registered_at_ms: at,
+            week_anchor_ms: ABASE,
+        },
+    };
+    let mut session =
+        create_screen_archive_financial_positions(&data, config, scenario, account("100"), mode)
+            .unwrap();
+    assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+    session.resolve(ASIGNAL + 400).unwrap();
+    observe_archive_mark(&mut session, ASIGNAL, &terms);
+    let row = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms);
+    let first = row.outcome.unwrap();
+    assert_eq!(
+        first.f1.first_trigger.unwrap().reason,
+        ScreenArchiveExitReason::Financial
+    );
+    assert!(first.f1.funding_pending);
+    assert!(first.f1.paths[0].conditional_pnl.is_none());
+    let last = observe_archive_mark(&mut session, ASIGNAL + 2 * HOUR, &terms)
+        .outcome
+        .unwrap();
+    assert_eq!(last.f1.first_trigger, first.f1.first_trigger);
+    assert_eq!(
+        last.f1.paths[0].fee_only_cash,
+        first.f1.paths[0].fee_only_cash
+    );
+    assert!(!last.f1.funding_pending);
+    assert_eq!(last.f1.included_settlements, 1);
+    assert_eq!(last.f1.known_funding, first.f1.known_funding);
+    assert!(last.f1.paths[0].conditional_pnl.is_some());
+    assert!(!last.confirmation_eligible);
 }

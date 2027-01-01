@@ -162,3 +162,7 @@ pub use simulation::entity::screen::{
     ScreenArchiveFinancialMode, ScreenArchiveFinancialReport, ScreenArchiveFinancialScenario,
     ScreenArchiveFinancialValuation, ScreenArchiveFinancialVariant, ScreenArchiveMoneyRange,
 };
+
+pub use simulation::entity::screen::{
+    ScreenArchiveOutcomeLane, ScreenArchiveOutcomePath, ScreenArchiveOutcomeReport,
+};
