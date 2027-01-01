@@ -131,3 +131,8 @@ pub use simulation::entity::screen::{
     ScreenArchiveAccountScenario, ScreenArchivePositionInput, ScreenArchivePositionObservation,
     ScreenArchivePositionResolution,
 };
+
+pub use simulation::entity::screen::{
+    ScreenArchiveMarkGap, ScreenArchiveMarkGapReason, ScreenArchiveMarkReport,
+    ScreenArchiveMarkVariant, ScreenArchiveMarkVariantStatus,
+};

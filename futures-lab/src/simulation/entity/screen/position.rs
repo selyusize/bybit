@@ -2,8 +2,12 @@ use super::{
     ScreenArchiveEntryReport, ScreenArchiveHeader, ScreenArchiveInput, ScreenArchiveReport,
     ScreenArchiveRequest, ScreenCosts, ScreenEntryInput, ScreenEntryOutcome, ScreenEntryPriceModel,
     ScreenEntryScenario, ScreenOpenPosition, ScreenSizingCandidate, ScreenSizingCapital,
-    ScreenSizingDisposition, ScreenSizingReport, ScreenSizingRequest, archive::ArchiveState,
-    entry::EntryResolution, screen::receipt, size,
+    ScreenSizingDisposition, ScreenSizingReport, ScreenSizingRequest,
+    archive::ArchiveState,
+    entry::EntryResolution,
+    mark::{ArchiveMarkState, ScreenArchiveMarkReport},
+    screen::receipt,
+    size,
 };
 use crate::{
     Error,
@@ -44,6 +48,7 @@ pub struct ScreenArchivePositionObservation {
     pub model_version: &'static str,
     pub candidate: ScreenArchiveReport,
     pub sizing: Option<ScreenSizingReport>,
+    pub mark_path: Option<ScreenArchiveMarkReport>,
     pub pending: bool,
     pub position_unresolved: bool,
     pub confirmation_eligible: bool,
@@ -66,6 +71,7 @@ pub(crate) struct ArchivePositionState<'a> {
     resolution: EntryResolution,
     pending: Option<ScreenSizingReport>,
     open: Option<ScreenArchivePositionResolution>,
+    mark: Option<ArchiveMarkState>,
 }
 
 fn flat_capital(account: &ScreenArchiveAccountScenario, decision: u64) -> ScreenSizingCapital {
@@ -153,6 +159,7 @@ impl<'a> ArchivePositionState<'a> {
             resolution,
             pending: None,
             open: None,
+            mark: None,
         })
     }
 
@@ -208,12 +215,18 @@ impl<'a> ArchivePositionState<'a> {
         } else {
             None
         };
+        let mark_path = match (&self.open, &mut self.mark) {
+            (Some(open), Some(mark)) => Some(mark.observe(open, &candidate)?),
+            (None, None) => None,
+            _ => return Err(Error::InvalidScreen),
+        };
         Ok(ScreenArchivePositionObservation {
             account: self.account.clone(),
             capital_assumption: CAPITAL_ASSUMPTION,
             model_version: "F1-screen-archive-position-candidate-assumed-v1",
             candidate,
             sizing,
+            mark_path,
             pending: self.pending.is_some(),
             position_unresolved: self.open.is_some(),
             confirmation_eligible: false,
@@ -259,7 +272,8 @@ impl<'a> ArchivePositionState<'a> {
         if report.entry.entry.outcome != ScreenEntryOutcome::Pending {
             self.pending = None;
         }
-        if report.position.is_some() {
+        if let Some(position) = &report.position {
+            self.mark = Some(ArchiveMarkState::new(position));
             self.open = Some(report.clone());
         }
         Ok(report)

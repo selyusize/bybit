@@ -50,3 +50,10 @@ pub use position::{
     ScreenArchiveAccountScenario, ScreenArchivePositionInput, ScreenArchivePositionObservation,
     ScreenArchivePositionResolution,
 };
+
+mod mark;
+
+pub use mark::{
+    ScreenArchiveMarkGap, ScreenArchiveMarkGapReason, ScreenArchiveMarkReport,
+    ScreenArchiveMarkVariant, ScreenArchiveMarkVariantStatus,
+};

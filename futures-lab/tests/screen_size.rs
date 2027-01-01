@@ -762,6 +762,32 @@ fn archive_fixture_for(
     futures_lab::ScreenArchiveRequest,
     ScreenEntryScenario,
 ) {
+    archive_mark_fixture(side, MarkCase::Normal)
+}
+
+#[derive(Clone, Copy)]
+enum MarkCase {
+    Normal,
+    Ambiguous,
+    MissingHour,
+    LateHour,
+    MinuteOnly,
+    ExcludedHour,
+    ChangedSuffix,
+    QuietThenGap,
+    F2ProfitOnly,
+    ContractGap,
+    HoldingBoundary,
+}
+
+fn archive_mark_fixture(
+    side: PositionSide,
+    case: MarkCase,
+) -> (
+    futures_lab::VerifiedDataset,
+    futures_lab::ScreenArchiveRequest,
+    ScreenEntryScenario,
+) {
     use futures_lab::{
         DatasetClass, DatasetPartition, DatasetRecord, DatasetRecordKind, DatasetSpec,
         ScreenArchiveClock, ScreenArchiveRequest, read_dataset, seal_dataset,
@@ -770,7 +796,17 @@ fn archive_fixture_for(
     let dir = tempfile::tempdir().unwrap();
     let partition = DatasetPartition::Preparation;
     std::fs::create_dir(dir.path().join(partition.path_name())).unwrap();
-    let rows=(0..24).flat_map(|i|{
+    let hours = if matches!(case, MarkCase::HoldingBoundary) {
+        192
+    } else {
+        24
+    };
+    let snapshot = if matches!(case, MarkCase::HoldingBoundary) {
+        ABASE + (hours + 6) * HOUR
+    } else {
+        SNAPSHOT
+    };
+    let rows=(0..hours).flat_map(|i|{
         let (h,l,c)=match (i,side) {
             (20, PositionSide::Long)=>("105","100","104"),
             (21, PositionSide::Long)=>("107","103","106"),
@@ -778,13 +814,32 @@ fn archive_fixture_for(
             (21, PositionSide::Short)=>("94","90","92"),
             _=>("101","99","100"),
         };
-        [false,true].map(|mark|{
-            DatasetRecord{
+        [false,true].into_iter().filter_map(move |mark|{
+            if i==22 && (matches!(case, MarkCase::ExcludedHour) || (mark && matches!(case, MarkCase::MissingHour)) || (!mark && matches!(case, MarkCase::ContractGap))) {
+                return None;
+            }
+            let (o,h,l,c)=if mark && !matches!(case, MarkCase::Normal) {
+                match i {
+                    21 if side == PositionSide::Short => ("92","105","75","92"),
+                    21 => ("106","115","90","106"),
+                    189.. if matches!(case, MarkCase::HoldingBoundary) => ("104","114","90","104"),
+                    22.. if matches!(case, MarkCase::HoldingBoundary) => ("104","105","103","104"),
+                    22 if side == PositionSide::Short => ("94","103","73","94"),
+                    22 if matches!(case, MarkCase::QuietThenGap) => ("104","108","102","105"),
+                    22 if matches!(case, MarkCase::F2ProfitOnly) => ("104","114","102","110"),
+                    22 => ("104","114","98","104"),
+                    23 if matches!(case, MarkCase::ChangedSuffix) => ("105","108","102","105"),
+                    23 => ("90","94","89","92"),
+                    _ => (c,h,l,c),
+                }
+            } else {(c,h,l,c)};
+            let end = if mark && i==22 && matches!(case, MarkCase::MinuteOnly) {ABASE+i*HOUR+60_000} else {ABASE+(i+1)*HOUR};
+            Some(DatasetRecord{
                 source_ref:format!("fixture-{i}-{mark}"),source_sha256:"a".repeat(64),sequence:i+1,symbol:"ETHUSDT".into(),
                 kind:if mark{DatasetRecordKind::MarkCandle}else{DatasetRecordKind::ContractCandle},
-                start_ms:ABASE+i*HOUR,effective_at_ms:ABASE+(i+1)*HOUR,available_at_ms:SNAPSHOT,
-                payload:if mark{json!({"open":c,"high":h,"low":l,"close":c})}else{json!({"open":c,"high":h,"low":l,"close":c,"volume_base":"1","turnover_quote":"100"})},
-            }
+                start_ms:ABASE+i*HOUR,effective_at_ms:end,available_at_ms:if mark && i==22 && matches!(case, MarkCase::LateHour) {snapshot+1000} else {snapshot},
+                payload:if mark{json!({"open":o,"high":h,"low":l,"close":c})}else{json!({"open":o,"high":h,"low":l,"close":c,"volume_base":"1","turnover_quote":"100"})},
+            })
         })
     });
     let pin = seal_dataset(
@@ -794,31 +849,38 @@ fn archive_fixture_for(
             data_class: DatasetClass::PublicHistorical,
             availability_model: DatasetAvailability::RestReceipt,
             start_ms: ABASE,
-            end_exclusive_ms: ABASE + 24 * HOUR,
-            exclusions: vec![],
+            end_exclusive_ms: ABASE + hours * HOUR,
+            exclusions: if matches!(case, MarkCase::ExcludedHour) {
+                vec![futures_lab::DatasetRange {
+                    start_ms: ASIGNAL + HOUR,
+                    end_exclusive_ms: ASIGNAL + 2 * HOUR,
+                }]
+            } else {
+                vec![]
+            },
         },
         rows.map(Ok),
     )
     .unwrap();
     let data = read_dataset(dir.path(), &pin).unwrap();
     let scenario = ScreenEntryScenario {
-        registered_at_ms: SNAPSHOT + 1,
+        registered_at_ms: snapshot + 1,
         ..scenario()
     };
     let config = ScreenArchiveRequest {
         symbol: "ETHUSDT".into(),
         start_ms: ABASE,
-        end_exclusive_ms: ABASE + 24 * HOUR,
+        end_exclusive_ms: ABASE + hours * HOUR,
         latency: ScreenLatency::Ms250,
         clock: ScreenArchiveClock {
             scenario_id: "assumed-clock".into(),
-            registered_at_ms: SNAPSHOT + 1,
-            archive_as_of_ms: SNAPSHOT,
+            registered_at_ms: snapshot + 1,
+            archive_as_of_ms: snapshot,
             contract_delay_ms: 100,
             mark_delay_ms: 150,
             decision_delay_ms: 150,
         },
-        run_as_of_ms: SNAPSHOT + 2,
+        run_as_of_ms: snapshot + 2,
     };
     (data, config, scenario)
 }
@@ -1310,4 +1372,359 @@ fn first_partial_mark_bar_of_sized_position_is_unknown_even_if_stop_touched() {
             .first_complete_minute_start_ms,
         ASIGNAL + 60_000
     );
+}
+
+fn observe_archive_mark(
+    session: &mut futures_lab::ScreenArchivePositionSession<'_>,
+    start: u64,
+    terms: &TradingTerms,
+) -> futures_lab::ScreenArchivePositionObservation {
+    session
+        .observe(futures_lab::ScreenArchivePositionInput {
+            expected_start_ms: start,
+            costs: None,
+            spec: None,
+            terms,
+        })
+        .unwrap()
+}
+
+#[test]
+fn archive_mark_paths_use_private_position_and_do_not_apply_partial_hour() {
+    use futures_lab::{
+        ScreenArchiveMarkGapReason, ScreenArchiveMarkVariantStatus, ScreenLiquidation,
+        ScreenTriggerReason, create_screen_archive_positions,
+    };
+    let (data, config, scenario) = archive_mark_fixture(PositionSide::Long, MarkCase::Ambiguous);
+    let (cost, spec, terms) = archive_position_inputs();
+    let mut session =
+        create_screen_archive_positions(&data, config, scenario, account("100")).unwrap();
+    let candidate = position_warmup(&mut session, &cost, Some(&spec), &terms);
+    assert!(candidate.mark_path.is_none());
+    session.resolve(ASIGNAL + 400).unwrap();
+    let first = observe_archive_mark(&mut session, ASIGNAL, &terms);
+    let path = first.mark_path.unwrap();
+    assert_eq!(
+        path.unknown_interval.as_ref().unwrap().reason,
+        ScreenArchiveMarkGapReason::PartialEntryHour
+    );
+    assert_eq!(path.unknown_interval.as_ref().unwrap().start_ms, ASIGNAL);
+    assert_eq!(
+        path.unknown_interval.as_ref().unwrap().end_exclusive_ms,
+        ASIGNAL + HOUR
+    );
+    assert_eq!(path.unknown_bar_count, 1);
+    assert_eq!(path.unknown_bar_ms, HOUR);
+    assert_eq!(path.f1.status, ScreenArchiveMarkVariantStatus::Unobserved);
+    assert!(path.f1.bar.is_none() && path.f2.bar.is_none());
+    assert_eq!(path.mark_source.unwrap().record.available_at_ms, SNAPSHOT);
+    let second = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms);
+    assert!(second.position_unresolved);
+    let mut path = second.mark_path.unwrap();
+    assert!(path.unknown_interval.is_none());
+    assert_eq!(path.unknown_bar_count, 1);
+    assert_eq!(path.unknown_bar_ms, HOUR);
+    assert!(path.conditional_on_survival);
+    assert!(!path.risk_path_verified && !path.confirmation_eligible);
+    let source = path.mark_source.as_ref().unwrap();
+    assert_eq!(source.record.available_at_ms, SNAPSHOT);
+    assert_eq!(source.modeled_available_at_ms, ASIGNAL + 2 * HOUR + 150);
+    assert_eq!(
+        path.f1.status,
+        ScreenArchiveMarkVariantStatus::FirstConditionalTrigger
+    );
+    let f1 = path.f1.bar.as_ref().unwrap();
+    assert_eq!(f1.position.as_ref().unwrap().quantity, d("0.05"));
+    assert_eq!(f1.position.as_ref().unwrap().stop, d("99.7"));
+    assert!(f1.position.as_ref().unwrap().profit.is_none());
+    assert_eq!(f1.liquidation, Some(ScreenLiquidation::Unknown));
+    assert_eq!(f1.liquidation_touched, None);
+    assert!(f1.conditional_fee_only_range.is_none());
+    assert!(
+        f1.paths
+            .iter()
+            .all(|p| p.trigger.as_ref().unwrap().reason == ScreenTriggerReason::Stop)
+    );
+    let f2 = path.f2.bar.as_ref().unwrap();
+    assert!(f2.ambiguous);
+    assert_eq!(
+        f2.paths[0].trigger.as_ref().unwrap().reason,
+        ScreenTriggerReason::Profit
+    );
+    assert_eq!(
+        f2.paths[1].trigger.as_ref().unwrap().reason,
+        ScreenTriggerReason::Stop
+    );
+    assert_eq!(
+        f2.paths[0].cash.as_ref().unwrap().opening_fee,
+        session
+            .open_position()
+            .unwrap()
+            .sizing
+            .selected
+            .as_ref()
+            .unwrap()
+            .open_fee
+    );
+    assert!(f2.conditional_fee_only_range.is_none());
+    path.f1.first_conditional_trigger_start_ms = None;
+    path.f2.first_conditional_trigger_start_ms = None;
+    let third = observe_archive_mark(&mut session, ASIGNAL + 2 * HOUR, &terms);
+    let path = third.mark_path.unwrap();
+    assert_eq!(
+        path.f1.status,
+        ScreenArchiveMarkVariantStatus::AfterConditionalTrigger
+    );
+    assert_eq!(
+        path.f2.status,
+        ScreenArchiveMarkVariantStatus::AfterConditionalTrigger
+    );
+    assert_eq!(
+        path.f1.first_conditional_trigger_start_ms,
+        Some(ASIGNAL + HOUR)
+    );
+    assert!(path.f1.bar.is_none() && path.f2.bar.is_none());
+    assert!(third.position_unresolved && third.sizing.is_none());
+    assert!(session.open_position().is_some());
+}
+
+#[test]
+fn missing_late_minute_and_excluded_marks_do_not_become_hourly_prices() {
+    use futures_lab::{
+        ScreenArchiveMarkGapReason, ScreenArchiveMarkVariantStatus, create_screen_archive_positions,
+    };
+    for (case, reason) in [
+        (
+            MarkCase::MissingHour,
+            ScreenArchiveMarkGapReason::MissingFromSnapshot,
+        ),
+        (
+            MarkCase::LateHour,
+            ScreenArchiveMarkGapReason::MissingFromSnapshot,
+        ),
+        (
+            MarkCase::MinuteOnly,
+            ScreenArchiveMarkGapReason::MissingFromSnapshot,
+        ),
+        (MarkCase::ExcludedHour, ScreenArchiveMarkGapReason::Excluded),
+    ] {
+        let (data, config, scenario) = archive_mark_fixture(PositionSide::Long, case);
+        let (cost, spec, terms) = archive_position_inputs();
+        let mut session =
+            create_screen_archive_positions(&data, config, scenario, account("100")).unwrap();
+        assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+        session.resolve(ASIGNAL + 400).unwrap();
+        observe_archive_mark(&mut session, ASIGNAL, &terms);
+        let missing = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms);
+        let p = missing.mark_path.unwrap();
+        assert_eq!(p.unknown_interval.unwrap().reason, reason);
+        assert_eq!(p.unknown_bar_count, 2);
+        assert_eq!(p.unknown_bar_ms, 2 * HOUR);
+        assert!(p.mark_source.is_none());
+        assert!(p.f1.bar.is_none() && p.f2.bar.is_none());
+        let known = observe_archive_mark(&mut session, ASIGNAL + 2 * HOUR, &terms);
+        let p = known.mark_path.unwrap();
+        assert_eq!(p.unknown_bar_count, 2);
+        assert_eq!(
+            p.f1.status,
+            ScreenArchiveMarkVariantStatus::FirstConditionalTrigger
+        );
+        let b = p.f1.bar.unwrap();
+        assert!(
+            b.paths
+                .iter()
+                .all(|p| p.trigger.as_ref().unwrap().opening_gap)
+        );
+        assert_eq!(b.paths[0].trigger.as_ref().unwrap().mark_price, d("90"));
+        assert!(known.position_unresolved);
+    }
+}
+
+#[test]
+fn mark_path_prefix_does_not_depend_on_later_archive_suffix() {
+    use futures_lab::create_screen_archive_positions;
+    let mut results = Vec::new();
+    for case in [MarkCase::Ambiguous, MarkCase::ChangedSuffix] {
+        let (data, config, scenario) = archive_mark_fixture(PositionSide::Long, case);
+        let (cost, spec, terms) = archive_position_inputs();
+        let mut session =
+            create_screen_archive_positions(&data, config, scenario, account("100")).unwrap();
+        position_warmup(&mut session, &cost, Some(&spec), &terms);
+        session.resolve(ASIGNAL + 400).unwrap();
+        let a = observe_archive_mark(&mut session, ASIGNAL, &terms).mark_path;
+        let b = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms).mark_path;
+        results.push((
+            serde_json::to_vec(&(a, b)).unwrap(),
+            session.header().data_sha256.clone(),
+        ));
+    }
+    assert_eq!(results[0].0, results[1].0);
+    assert_ne!(results[0].1, results[1].1);
+}
+
+#[test]
+fn first_conditional_protection_triggers_are_independent_for_f1_and_f2() {
+    use futures_lab::{
+        ScreenArchiveMarkVariantStatus, ScreenTriggerReason, create_screen_archive_positions,
+    };
+    let (data, config, scenario) = archive_mark_fixture(PositionSide::Long, MarkCase::F2ProfitOnly);
+    let (cost, spec, terms) = archive_position_inputs();
+    let mut session =
+        create_screen_archive_positions(&data, config, scenario, account("100")).unwrap();
+    position_warmup(&mut session, &cost, Some(&spec), &terms);
+    session.resolve(ASIGNAL + 400).unwrap();
+    observe_archive_mark(&mut session, ASIGNAL, &terms);
+    let next = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms)
+        .mark_path
+        .unwrap();
+    assert_eq!(next.f1.status, ScreenArchiveMarkVariantStatus::NoTrigger);
+    assert_eq!(
+        next.f2.status,
+        ScreenArchiveMarkVariantStatus::FirstConditionalTrigger
+    );
+    assert!(
+        next.f2
+            .bar
+            .unwrap()
+            .paths
+            .iter()
+            .all(|p| p.trigger.as_ref().unwrap().reason == ScreenTriggerReason::Profit)
+    );
+    let later = observe_archive_mark(&mut session, ASIGNAL + 2 * HOUR, &terms)
+        .mark_path
+        .unwrap();
+    assert_eq!(
+        later.f1.status,
+        ScreenArchiveMarkVariantStatus::FirstConditionalTrigger
+    );
+    assert_eq!(
+        later.f2.status,
+        ScreenArchiveMarkVariantStatus::AfterConditionalTrigger
+    );
+    assert_eq!(
+        later.f1.first_conditional_trigger_start_ms,
+        Some(ASIGNAL + 2 * HOUR)
+    );
+    assert_eq!(
+        later.f2.first_conditional_trigger_start_ms,
+        Some(ASIGNAL + HOUR)
+    );
+    assert!(later.f2.bar.is_none());
+}
+
+#[test]
+fn known_hour_without_touch_does_not_close_or_clear_unknown_prefix() {
+    use futures_lab::{ScreenArchiveMarkVariantStatus, create_screen_archive_positions};
+    let (data, config, scenario) = archive_mark_fixture(PositionSide::Long, MarkCase::QuietThenGap);
+    let (cost, spec, terms) = archive_position_inputs();
+    let mut session =
+        create_screen_archive_positions(&data, config, scenario, account("100")).unwrap();
+    position_warmup(&mut session, &cost, Some(&spec), &terms);
+    session.resolve(ASIGNAL + 400).unwrap();
+    observe_archive_mark(&mut session, ASIGNAL, &terms);
+    let next = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms)
+        .mark_path
+        .unwrap();
+    assert_eq!(next.f1.status, ScreenArchiveMarkVariantStatus::NoTrigger);
+    assert_eq!(next.f2.status, ScreenArchiveMarkVariantStatus::NoTrigger);
+    assert!(next.f1.bar.unwrap().paths.iter().all(|p| p.cash.is_none()));
+    assert_eq!(next.unknown_bar_count, 1);
+    let later = observe_archive_mark(&mut session, ASIGNAL + 2 * HOUR, &terms)
+        .mark_path
+        .unwrap();
+    assert_eq!(
+        later.f1.status,
+        ScreenArchiveMarkVariantStatus::FirstConditionalTrigger
+    );
+    let cash = later.f1.bar.unwrap().paths[0].cash.clone().unwrap();
+    assert_eq!(cash.proxy_exit_price, d("89.95"));
+    assert_eq!(later.unknown_bar_count, 1);
+    assert!(!later.risk_path_verified);
+}
+
+#[test]
+fn short_mark_intrabar_paths_reverse_profit_and_stop_order() {
+    use futures_lab::{ScreenTriggerReason, create_screen_archive_positions};
+    let (data, config, scenario) = archive_mark_fixture(PositionSide::Short, MarkCase::Ambiguous);
+    let (cost, spec, terms) = archive_position_inputs();
+    let mut session =
+        create_screen_archive_positions(&data, config, scenario, account("100")).unwrap();
+    assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+    session.resolve(ASIGNAL + 400).unwrap();
+    observe_archive_mark(&mut session, ASIGNAL, &terms);
+    let row = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms)
+        .mark_path
+        .unwrap();
+    let bar = row.f2.bar.unwrap();
+    assert!(bar.ambiguous);
+    assert_eq!(
+        bar.paths[0].trigger.as_ref().unwrap().reason,
+        ScreenTriggerReason::Stop
+    );
+    assert_eq!(
+        bar.paths[1].trigger.as_ref().unwrap().reason,
+        ScreenTriggerReason::Profit
+    );
+    assert!(
+        row.f1
+            .bar
+            .unwrap()
+            .paths
+            .iter()
+            .all(|p| p.trigger.as_ref().unwrap().reason == ScreenTriggerReason::Stop)
+    );
+}
+
+#[test]
+fn mark_accompaniment_does_not_need_contract_candle_or_new_entry_costs() {
+    use futures_lab::{ScreenArchiveMarkVariantStatus, create_screen_archive_positions};
+    let (data, config, scenario) = archive_mark_fixture(PositionSide::Long, MarkCase::ContractGap);
+    let (cost, spec, terms) = archive_position_inputs();
+    let mut session =
+        create_screen_archive_positions(&data, config, scenario, account("100")).unwrap();
+    position_warmup(&mut session, &cost, Some(&spec), &terms);
+    session.resolve(ASIGNAL + 400).unwrap();
+    observe_archive_mark(&mut session, ASIGNAL, &terms);
+    let row = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms);
+    assert!(row.candidate.contract_source.is_none());
+    assert!(row.candidate.row.costs.is_none());
+    let path = row.mark_path.unwrap();
+    assert!(path.unknown_interval.is_none());
+    assert_eq!(
+        path.f1.status,
+        ScreenArchiveMarkVariantStatus::FirstConditionalTrigger
+    );
+    assert_eq!(path.f1.bar.unwrap().costs.unwrap(), cost);
+}
+
+#[test]
+fn full_hour_crossing_holding_deadline_cannot_price_a_frozen_horizon_exit() {
+    use futures_lab::{
+        ScreenArchiveMarkGapReason, ScreenArchiveMarkVariantStatus, create_screen_archive_positions,
+    };
+    let (data, config, scenario) =
+        archive_mark_fixture(PositionSide::Long, MarkCase::HoldingBoundary);
+    let (cost, spec, terms) = archive_position_inputs();
+    let mut session =
+        create_screen_archive_positions(&data, config, scenario, account("100")).unwrap();
+    position_warmup(&mut session, &cost, Some(&spec), &terms);
+    session.resolve(ASIGNAL + 400).unwrap();
+    observe_archive_mark(&mut session, ASIGNAL, &terms);
+    for i in 1..168 {
+        let p = observe_archive_mark(&mut session, ASIGNAL + i * HOUR, &terms)
+            .mark_path
+            .unwrap();
+        assert_eq!(p.f1.status, ScreenArchiveMarkVariantStatus::NoTrigger);
+        assert!(p.unknown_interval.is_none());
+    }
+    let p = observe_archive_mark(&mut session, ASIGNAL + 168 * HOUR, &terms)
+        .mark_path
+        .unwrap();
+    assert_eq!(
+        p.unknown_interval.unwrap().reason,
+        ScreenArchiveMarkGapReason::HoldingBoundaryUnmodeled
+    );
+    assert!(p.f1.bar.is_none() && p.f2.bar.is_none());
+    assert_eq!(p.unknown_bar_count, 2);
+    assert!(session.open_position().is_some());
 }
