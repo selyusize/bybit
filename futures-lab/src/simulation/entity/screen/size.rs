@@ -184,7 +184,7 @@ pub struct ScreenSizingLot {
     pub reasons: Vec<ScreenSizingReason>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ScreenSizingReport {
     pub model_version: &'static str,
     pub candidate: ScreenCandidateReport,
@@ -411,7 +411,7 @@ fn schedule(
     }))
 }
 
-fn fee(notional: Decimal, rate: Decimal) -> Result<Decimal, Error> {
+pub(super) fn fee(notional: Decimal, rate: Decimal) -> Result<Decimal, Error> {
     Ok(multiply(notional, rate)?.round_dp_with_strategy(18, RoundingStrategy::ToPositiveInfinity))
 }
 

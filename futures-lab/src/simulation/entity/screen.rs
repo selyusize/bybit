@@ -42,3 +42,11 @@ pub use size::{
     ScreenSizingReport, ScreenSizingRequest, ScreenSizingSpecProof, ScreenSizingUnknown,
     ScreenTermProof,
 };
+
+mod position;
+
+pub(crate) use position::ArchivePositionState;
+pub use position::{
+    ScreenArchiveAccountScenario, ScreenArchivePositionInput, ScreenArchivePositionObservation,
+    ScreenArchivePositionResolution,
+};

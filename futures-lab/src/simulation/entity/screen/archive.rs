@@ -275,6 +275,10 @@ impl<'a> ArchiveState<'a> {
         &self.header
     }
 
+    pub(super) fn register_entry_scenario(&mut self, scenario: ScreenEntryScenario) {
+        self.header.entry_scenario = Some(scenario);
+    }
+
     pub(crate) fn observe(
         &mut self,
         input: ScreenArchiveInput<'_>,
@@ -367,7 +371,7 @@ impl<'a> ArchiveEntryState<'a> {
         }
         let resolution = EntryResolution::new(scenario.clone(), request.run_as_of_ms)?;
         let mut archive = ArchiveState::new(dataset, request)?;
-        archive.header.entry_scenario = Some(scenario);
+        archive.register_entry_scenario(scenario);
         Ok(Self {
             archive,
             resolution,

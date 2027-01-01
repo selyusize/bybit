@@ -988,3 +988,72 @@ pub fn assess_screen_size(
     use crate::simulation::command::assess_screen_size::{Command, Handler};
     Handler.handle(Command { input })
 }
+
+pub struct ScreenArchivePositionSession<'a> {
+    state: crate::simulation::entity::screen::ArchivePositionState<'a>,
+    failed: bool,
+}
+
+impl ScreenArchivePositionSession<'_> {
+    pub fn header(&self) -> &crate::ScreenArchiveHeader {
+        self.state.header()
+    }
+
+    pub fn account(&self) -> &crate::ScreenArchiveAccountScenario {
+        self.state.account()
+    }
+
+    pub fn open_position(&self) -> Option<&crate::ScreenArchivePositionResolution> {
+        self.state.open_position()
+    }
+
+    pub fn observe(
+        &mut self,
+        input: crate::ScreenArchivePositionInput<'_>,
+    ) -> Result<crate::ScreenArchivePositionObservation, Error> {
+        use crate::simulation::command::observe_screen_archive_position::{Command, Handler};
+        if self.failed {
+            return Err(Error::InvalidScreen);
+        }
+        let result = Handler.handle(Command {
+            state: &mut self.state,
+            input,
+        });
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    pub fn resolve(
+        &mut self,
+        as_of_ms: u64,
+    ) -> Result<crate::ScreenArchivePositionResolution, Error> {
+        use crate::simulation::command::resolve_screen_archive_position::{Command, Handler};
+        if self.failed {
+            return Err(Error::InvalidScreen);
+        }
+        let result = Handler.handle(Command {
+            state: &mut self.state,
+            as_of_ms,
+        });
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+pub fn create_screen_archive_positions(
+    dataset: &crate::VerifiedDataset,
+    request: crate::ScreenArchiveRequest,
+    scenario: crate::ScreenEntryScenario,
+    account: crate::ScreenArchiveAccountScenario,
+) -> Result<ScreenArchivePositionSession<'_>, Error> {
+    Ok(ScreenArchivePositionSession {
+        state: crate::simulation::entity::screen::ArchivePositionState::new(
+            dataset, request, scenario, account,
+        )?,
+        failed: false,
+    })
+}

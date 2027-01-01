@@ -743,22 +743,41 @@ fn actual_reference_price_model_and_screen_size_have_identical_conditional_price
     );
 }
 
-#[test]
-fn archived_candidate_size_retains_receipt_and_is_not_actual_admission() {
+const ABASE: u64 = 489_000 * HOUR;
+const ASIGNAL: u64 = ABASE + 21 * HOUR;
+const SNAPSHOT: u64 = ABASE + 30 * HOUR;
+
+fn archive_fixture() -> (
+    futures_lab::VerifiedDataset,
+    futures_lab::ScreenArchiveRequest,
+    ScreenEntryScenario,
+) {
+    archive_fixture_for(PositionSide::Long)
+}
+
+fn archive_fixture_for(
+    side: PositionSide,
+) -> (
+    futures_lab::VerifiedDataset,
+    futures_lab::ScreenArchiveRequest,
+    ScreenEntryScenario,
+) {
     use futures_lab::{
         DatasetClass, DatasetPartition, DatasetRecord, DatasetRecordKind, DatasetSpec,
-        ScreenArchiveClock, ScreenArchiveInput, ScreenArchiveRequest,
-        create_screen_archive_entries, read_dataset, seal_dataset,
+        ScreenArchiveClock, ScreenArchiveRequest, read_dataset, seal_dataset,
     };
     use serde_json::json;
-    const ABASE: u64 = 489_000 * HOUR;
-    const ASIGNAL: u64 = ABASE + 21 * HOUR;
-    const SNAPSHOT: u64 = ABASE + 30 * HOUR;
     let dir = tempfile::tempdir().unwrap();
     let partition = DatasetPartition::Preparation;
     std::fs::create_dir(dir.path().join(partition.path_name())).unwrap();
     let rows=(0..24).flat_map(|i|{
-        let (h,l,c)=if i==20{("105","100","104")}else{("101","99","100")};
+        let (h,l,c)=match (i,side) {
+            (20, PositionSide::Long)=>("105","100","104"),
+            (21, PositionSide::Long)=>("107","103","106"),
+            (20, PositionSide::Short)=>("95","94","94"),
+            (21, PositionSide::Short)=>("94","90","92"),
+            _=>("101","99","100"),
+        };
         [false,true].map(|mark|{
             DatasetRecord{
                 source_ref:format!("fixture-{i}-{mark}"),source_sha256:"a".repeat(64),sequence:i+1,symbol:"ETHUSDT".into(),
@@ -801,6 +820,13 @@ fn archived_candidate_size_retains_receipt_and_is_not_actual_admission() {
         },
         run_as_of_ms: SNAPSHOT + 2,
     };
+    (data, config, scenario)
+}
+
+#[test]
+fn archived_candidate_size_retains_receipt_and_is_not_actual_admission() {
+    use futures_lab::{ScreenArchiveInput, create_screen_archive_entries};
+    let (data, config, scenario) = archive_fixture();
     let mut session = create_screen_archive_entries(&data, config, scenario.clone()).unwrap();
     let mut c = None;
     let mut terms_cost = costs();
@@ -926,4 +952,362 @@ fn stale_capital_and_unavailable_daily_baseline_never_authorize_size() {
     ))
     .unwrap();
     assert_eq!(r.unknown, Some(ScreenSizingUnknown::CapitalUnavailable));
+}
+
+fn archive_position_inputs() -> (ScreenCosts, TermVersion<InstrumentSpec>, TradingTerms) {
+    let mut cost = costs();
+    cost.available_at_ms = ABASE - 1;
+    let mut spec = spec();
+    spec.effective_from_ms = ABASE - 1;
+    spec.available_at_ms = ABASE - 1;
+    spec.effective_until_ms = ABASE + 30 * 24 * HOUR;
+    spec.value.launch_time_ms = ABASE - 1000;
+    let mut terms = TradingTerms::new("ETHUSDT").unwrap();
+    let mut fee = version(FeeRates {
+        maker_rate: d("0"),
+        taker_rate: d("0.00055"),
+    });
+    fee.effective_from_ms = ABASE - 1;
+    fee.available_at_ms = ABASE - 1;
+    fee.effective_until_ms = spec.effective_until_ms;
+    terms.append_fee(fee).unwrap();
+    let mut risk = version(RiskSchedule {
+        tiers: vec![tier(1, "1000000", "0.5", "50", "0")],
+    });
+    risk.effective_from_ms = ABASE - 1;
+    risk.available_at_ms = ABASE - 1;
+    risk.effective_until_ms = spec.effective_until_ms;
+    terms.append_tier(risk).unwrap();
+    let mut funding = version(FundingInterval {
+        minutes: 480,
+        anchor_ms: ABASE,
+    });
+    funding.effective_from_ms = ABASE - 1;
+    funding.available_at_ms = ABASE - 1;
+    funding.effective_until_ms = spec.effective_until_ms;
+    terms.append_interval(funding).unwrap();
+    (cost, spec, terms)
+}
+
+fn account(balance: &str) -> futures_lab::ScreenArchiveAccountScenario {
+    futures_lab::ScreenArchiveAccountScenario {
+        source_ref: "registered-virtual-capital".into(),
+        registered_at_ms: SNAPSHOT + 1,
+        initial_balance: d(balance),
+    }
+}
+
+fn position_warmup(
+    session: &mut futures_lab::ScreenArchivePositionSession<'_>,
+    cost: &ScreenCosts,
+    spec: Option<&TermVersion<InstrumentSpec>>,
+    terms: &TradingTerms,
+) -> futures_lab::ScreenArchivePositionObservation {
+    let mut last = None;
+    for i in 0..21 {
+        last = Some(
+            session
+                .observe(futures_lab::ScreenArchivePositionInput {
+                    expected_start_ms: ABASE + i * HOUR,
+                    costs: Some(cost),
+                    spec,
+                    terms,
+                })
+                .unwrap(),
+        );
+    }
+    last.unwrap()
+}
+
+#[test]
+fn archive_position_freezes_size_before_delay_and_blocks_add_on() {
+    use futures_lab::{
+        ScreenArchivePositionInput, ScreenEntryOutcome, create_screen_archive_positions,
+    };
+    let (data, config, scenario) = archive_fixture();
+    let (cost, mut spec, terms) = archive_position_inputs();
+    let mut session =
+        create_screen_archive_positions(&data, config, scenario, account("100")).unwrap();
+    let mut row = position_warmup(&mut session, &cost, Some(&spec), &terms);
+    assert!(row.pending);
+    assert_eq!(row.account, account("100"));
+    assert_eq!(row.account, *session.account());
+    let size = row.sizing.as_mut().unwrap();
+    assert_eq!(size.selected.as_ref().unwrap().quantity, d("0.05"));
+    size.selected.as_mut().unwrap().quantity = d("10");
+    row.candidate.row.candidate.as_mut().unwrap().stop = d("1");
+    spec.value.min_qty = d("99");
+    let pending = session.resolve(ASIGNAL + 399).unwrap();
+    assert_eq!(pending.entry.entry.outcome, ScreenEntryOutcome::Pending);
+    assert!(pending.position.is_none());
+    assert!(session.open_position().is_none());
+    let open = session.resolve(ASIGNAL + 400).unwrap();
+    assert_eq!(open.entry.entry.outcome, ScreenEntryOutcome::Conditional);
+    let pos = open.position.as_ref().unwrap();
+    assert_eq!(pos.quantity, d("0.05"));
+    assert_eq!(pos.entry_price, d("104.06"));
+    assert_eq!(pos.stop, d("99.7"));
+    assert!(pos.profit.is_none());
+    assert!(open.entry.entry.entry.as_ref().unwrap().f2_profit.is_some());
+    assert_eq!(pos.first_fill_effective_ms, ASIGNAL + 400);
+    assert_eq!(
+        open.entry
+            .entry
+            .entry
+            .as_ref()
+            .unwrap()
+            .unknown_mark_from_ms,
+        ASIGNAL
+    );
+    assert!(!open.confirmation_eligible);
+    assert_eq!(open.account, account("100"));
+    assert_eq!(open.sizing.capital.as_ref().unwrap().free_balance, d("100"));
+    assert!(!open.entry.entry.mark_path_verified);
+    assert_eq!(
+        open.sizing
+            .archive_candidate
+            .as_ref()
+            .unwrap()
+            .contract_source
+            .as_ref()
+            .unwrap()
+            .record
+            .available_at_ms,
+        SNAPSHOT
+    );
+    let next = session
+        .observe(ScreenArchivePositionInput {
+            expected_start_ms: ASIGNAL,
+            costs: Some(&cost),
+            spec: Some(&spec),
+            terms: &terms,
+        })
+        .unwrap();
+    assert_eq!(next.candidate.row.exposure, TrendExposure::Unknown);
+    assert!(next.candidate.row.candidate.is_none());
+    assert!(next.sizing.is_none() && !next.pending && next.position_unresolved);
+    assert_eq!(
+        session
+            .open_position()
+            .unwrap()
+            .position
+            .as_ref()
+            .unwrap()
+            .quantity,
+        d("0.05")
+    );
+}
+
+#[test]
+fn unknown_or_rejected_size_never_creates_pending_position() {
+    use futures_lab::create_screen_archive_positions;
+    let (data, config, scenario) = archive_fixture();
+    let (cost, spec, terms) = archive_position_inputs();
+    for (spec, balance, disposition) in [
+        (None, "100", ScreenSizingDisposition::Unknown),
+        (Some(&spec), "1", ScreenSizingDisposition::SkipSize),
+    ] {
+        let mut session = create_screen_archive_positions(
+            &data,
+            config.clone(),
+            scenario.clone(),
+            account(balance),
+        )
+        .unwrap();
+        let row = position_warmup(&mut session, &cost, spec, &terms);
+        assert_eq!(row.sizing.unwrap().disposition, disposition);
+        assert!(!row.pending);
+        assert!(session.open_position().is_none());
+        assert!(session.resolve(ASIGNAL + 400).is_err());
+    }
+}
+
+#[test]
+fn expired_pending_never_opens_or_halts_next_flat_candidate() {
+    use futures_lab::{
+        ScreenArchivePositionInput, ScreenEntryOutcome, create_screen_archive_positions,
+    };
+    let (data, config, scenario) = archive_fixture();
+    let (cost, spec, terms) = archive_position_inputs();
+    let mut session =
+        create_screen_archive_positions(&data, config, scenario, account("100")).unwrap();
+    assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+    let expired = session.resolve(ASIGNAL + 2000).unwrap();
+    assert_eq!(expired.entry.entry.outcome, ScreenEntryOutcome::Unknown);
+    assert!(expired.position.is_none());
+    assert!(session.open_position().is_none());
+    let next = session
+        .observe(ScreenArchivePositionInput {
+            expected_start_ms: ASIGNAL,
+            costs: Some(&cost),
+            spec: Some(&spec),
+            terms: &terms,
+        })
+        .unwrap();
+    assert_eq!(next.candidate.row.exposure, TrendExposure::Flat);
+    assert!(next.pending);
+}
+
+#[test]
+fn pending_position_rejects_advancing_and_latches_error() {
+    use futures_lab::{ScreenArchivePositionInput, create_screen_archive_positions};
+    let (data, config, scenario) = archive_fixture();
+    let (cost, spec, terms) = archive_position_inputs();
+    let mut session =
+        create_screen_archive_positions(&data, config, scenario, account("100")).unwrap();
+    assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+    assert!(
+        session
+            .observe(ScreenArchivePositionInput {
+                expected_start_ms: ASIGNAL,
+                costs: Some(&cost),
+                spec: Some(&spec),
+                terms: &terms,
+            })
+            .is_err()
+    );
+    assert!(session.resolve(ASIGNAL + 400).is_err());
+    assert!(session.open_position().is_none());
+}
+
+#[test]
+fn scenario_account_requires_positive_balance_and_registration_before_run() {
+    use futures_lab::create_screen_archive_positions;
+    let (data, config, scenario) = archive_fixture();
+    assert!(
+        create_screen_archive_positions(&data, config.clone(), scenario.clone(), account("0"))
+            .is_err()
+    );
+    let mut late = account("100");
+    late.registered_at_ms = config.run_as_of_ms + 1;
+    assert!(create_screen_archive_positions(&data, config, scenario, late).is_err());
+}
+
+#[test]
+fn short_position_preserves_frozen_reserve_and_duplicate_resolve_cannot_open_again() {
+    use futures_lab::{ScreenEntryOutcome, create_screen_archive_positions};
+    let (data, config, scenario) = archive_fixture_for(PositionSide::Short);
+    let (cost, spec, terms) = archive_position_inputs();
+    let mut session =
+        create_screen_archive_positions(&data, config, scenario, account("100")).unwrap();
+    let row = position_warmup(&mut session, &cost, Some(&spec), &terms);
+    let quantity = row
+        .sizing
+        .as_ref()
+        .unwrap()
+        .selected
+        .as_ref()
+        .unwrap()
+        .quantity;
+    assert!(quantity > Decimal::ZERO);
+    let result = session.resolve(ASIGNAL + 401).unwrap();
+    assert_eq!(result.entry.entry.outcome, ScreenEntryOutcome::Conditional);
+    let pos = result.position.as_ref().unwrap();
+    let lot = result.sizing.selected.as_ref().unwrap();
+    assert_eq!(pos.side, PositionSide::Short);
+    assert_eq!(pos.quantity, quantity);
+    assert_eq!(
+        pos.entry_price,
+        result.sizing.prices.as_ref().unwrap().entry_proxy
+    );
+    assert!(lot.close_reserve >= lot.exit_fee);
+    assert!(lot.funding_reserve > Decimal::ZERO);
+    assert_eq!(pos.first_fill_effective_ms, ASIGNAL + 400);
+    assert_eq!(pos.first_fill_available_ms, ASIGNAL + 401);
+    assert!(session.resolve(ASIGNAL + 402).is_err());
+    assert_eq!(
+        session.open_position().unwrap().position.as_ref().unwrap(),
+        pos
+    );
+}
+
+#[test]
+fn rejected_size_can_advance_without_reusing_or_resetting_the_scenario_balance() {
+    use futures_lab::{
+        ScreenArchivePositionInput, ScreenSizingDisposition, create_screen_archive_positions,
+    };
+    let (data, config, scenario) = archive_fixture();
+    let (cost, spec, terms) = archive_position_inputs();
+    let mut session =
+        create_screen_archive_positions(&data, config, scenario, account("100")).unwrap();
+    let prior = position_warmup(&mut session, &cost, None, &terms);
+    assert_eq!(
+        prior.sizing.unwrap().disposition,
+        ScreenSizingDisposition::Unknown
+    );
+    let next = session
+        .observe(ScreenArchivePositionInput {
+            expected_start_ms: ASIGNAL,
+            costs: Some(&cost),
+            spec: Some(&spec),
+            terms: &terms,
+        })
+        .unwrap();
+    assert_eq!(next.candidate.row.exposure, TrendExposure::Flat);
+    assert!(next.pending);
+    assert_eq!(
+        next.sizing.unwrap().capital.unwrap().conservative_equity,
+        d("100")
+    );
+    assert_eq!(
+        session
+            .resolve(ASIGNAL + HOUR + 400)
+            .unwrap()
+            .position
+            .unwrap()
+            .entry_price,
+        d("106.06")
+    );
+}
+
+#[test]
+fn first_partial_mark_bar_of_sized_position_is_unknown_even_if_stop_touched() {
+    use futures_lab::{
+        CandleInterval, CandleKind, ScreenBarRequest, ScreenLiquidation, ScreenStatus,
+        ScreenUnknown, assess_screen_bar, create_screen_archive_positions,
+    };
+    let (data, config, scenario) = archive_fixture();
+    let (cost, spec, terms) = archive_position_inputs();
+    let mut session =
+        create_screen_archive_positions(&data, config, scenario, account("100")).unwrap();
+    assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+    let result = session.resolve(ASIGNAL + 400).unwrap();
+    let pos = result.position.as_ref().unwrap();
+    let b = bar(ABASE, 21, "110", "90", "104", true);
+    let r = assess_screen_bar(ScreenBarRequest {
+        symbol: "ETHUSDT",
+        availability: DatasetAvailability::SyntheticFixture,
+        kind: CandleKind::Mark,
+        interval: CandleInterval::Hour,
+        expected_start_ms: ASIGNAL,
+        as_of_ms: b.available_at_ms,
+        bar: Some(&b),
+        position: pos,
+        costs: Some(&cost),
+        liquidation: &ScreenLiquidation::Unknown,
+    })
+    .unwrap();
+    assert_eq!(r.status, ScreenStatus::Unknown);
+    assert_eq!(r.unknown, Some(ScreenUnknown::PositionNotKnownAtOpen));
+    assert!(r.paths.is_empty());
+    assert_eq!(
+        result
+            .entry
+            .entry
+            .entry
+            .as_ref()
+            .unwrap()
+            .first_complete_hour_start_ms,
+        ASIGNAL + HOUR
+    );
+    assert_eq!(
+        result
+            .entry
+            .entry
+            .entry
+            .as_ref()
+            .unwrap()
+            .first_complete_minute_start_ms,
+        ASIGNAL + 60_000
+    );
 }

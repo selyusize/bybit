@@ -1,0 +1,267 @@
+use super::{
+    ScreenArchiveEntryReport, ScreenArchiveHeader, ScreenArchiveInput, ScreenArchiveReport,
+    ScreenArchiveRequest, ScreenCosts, ScreenEntryInput, ScreenEntryOutcome, ScreenEntryPriceModel,
+    ScreenEntryScenario, ScreenOpenPosition, ScreenSizingCandidate, ScreenSizingCapital,
+    ScreenSizingDisposition, ScreenSizingReport, ScreenSizingRequest, archive::ArchiveState,
+    entry::EntryResolution, screen::receipt, size,
+};
+use crate::{
+    Error,
+    simulation::entity::{
+        dataset::VerifiedDataset,
+        decimal_grid::multiply,
+        market_snapshot::InstrumentSpec,
+        trading_terms::{TermVersion, TradingTerms},
+        trend::TrendExposure,
+    },
+};
+use rust_decimal::Decimal;
+use serde::Serialize;
+
+const DAY_MS: u64 = 86_400_000;
+const CAPITAL_ASSUMPTION: &str =
+    "registered_usdt_scenario_flat_before_start_no_cash_flows_until_first_conditional_open";
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ScreenArchiveAccountScenario {
+    pub source_ref: String,
+    pub registered_at_ms: u64,
+    pub initial_balance: Decimal,
+}
+
+#[derive(Clone, Copy)]
+pub struct ScreenArchivePositionInput<'a> {
+    pub expected_start_ms: u64,
+    pub costs: Option<&'a ScreenCosts>,
+    pub spec: Option<&'a TermVersion<InstrumentSpec>>,
+    pub terms: &'a TradingTerms,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScreenArchivePositionObservation {
+    pub account: ScreenArchiveAccountScenario,
+    pub capital_assumption: &'static str,
+    pub model_version: &'static str,
+    pub candidate: ScreenArchiveReport,
+    pub sizing: Option<ScreenSizingReport>,
+    pub pending: bool,
+    pub position_unresolved: bool,
+    pub confirmation_eligible: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ScreenArchivePositionResolution {
+    pub account: ScreenArchiveAccountScenario,
+    pub capital_assumption: &'static str,
+    pub model_version: &'static str,
+    pub entry: ScreenArchiveEntryReport,
+    pub sizing: ScreenSizingReport,
+    pub position: Option<ScreenOpenPosition>,
+    pub confirmation_eligible: bool,
+}
+
+pub(crate) struct ArchivePositionState<'a> {
+    archive: ArchiveState<'a>,
+    account: ScreenArchiveAccountScenario,
+    resolution: EntryResolution,
+    pending: Option<ScreenSizingReport>,
+    open: Option<ScreenArchivePositionResolution>,
+}
+
+fn flat_capital(account: &ScreenArchiveAccountScenario, decision: u64) -> ScreenSizingCapital {
+    let day_start = decision / DAY_MS * DAY_MS;
+    ScreenSizingCapital {
+        source_ref: account.source_ref.clone(),
+        effective_at_ms: decision,
+        available_at_ms: decision,
+        day_start_ms: day_start,
+        day_start_available_ms: day_start,
+        conservative_equity: account.initial_balance,
+        day_start_equity: account.initial_balance,
+        free_balance: account.initial_balance,
+    }
+}
+
+fn open_geometry(
+    size: &ScreenSizingReport,
+    entry: &super::ScreenEntryReport,
+) -> Result<ScreenOpenPosition, Error> {
+    let plan = size
+        .candidate
+        .candidate
+        .as_ref()
+        .ok_or(Error::InvalidScreen)?;
+    let costs = size.candidate.costs.as_ref().ok_or(Error::InvalidScreen)?;
+    let prices = size.prices.as_ref().ok_or(Error::InvalidScreen)?;
+    let lot = size.selected.as_ref().ok_or(Error::InvalidScreen)?;
+    let fill = entry.entry.as_ref().ok_or(Error::InvalidScreen)?;
+    if entry.candidate != size.candidate
+        || entry.scenario != size.scenario
+        || size.disposition != ScreenSizingDisposition::ConditionalQuantity
+        || !lot.reasons.is_empty()
+        || lot.quantity <= Decimal::ZERO
+        || fill.side != plan.side
+        || fill.point.is_some()
+        || fill.source_price != prices.reference
+        || fill.price_proxy != prices.entry_proxy
+        || fill.limit_price != prices.entry_limit
+        || fill.stop != prices.stop
+        || fill.stop != plan.stop
+        || fill.modeled_effective_ms != plan.earliest_scenario_fill_ms
+        || fill.model_available_ms != entry.as_of_ms
+        || fill.open_fee_per_base != multiply(fill.price_proxy, costs.open_fee_rate)?
+        || lot.entry_notional != multiply(fill.price_proxy, lot.quantity)?
+        || lot.open_fee != size::fee(lot.entry_notional, costs.open_fee_rate)?
+    {
+        return Err(Error::InvalidScreen);
+    }
+    Ok(ScreenOpenPosition {
+        side: fill.side,
+        quantity: lot.quantity,
+        entry_price: fill.price_proxy,
+        signal_effective_ms: plan.signal_effective_ms,
+        signal_available_ms: plan.signal_available_ms,
+        entry_decision_ms: plan.decision_at_ms,
+        first_fill_effective_ms: fill.modeled_effective_ms,
+        first_fill_available_ms: fill.model_available_ms,
+        stop: fill.stop,
+        profit: None,
+    })
+}
+
+impl<'a> ArchivePositionState<'a> {
+    pub(crate) fn new(
+        dataset: &'a VerifiedDataset,
+        request: ScreenArchiveRequest,
+        scenario: ScreenEntryScenario,
+        account: ScreenArchiveAccountScenario,
+    ) -> Result<Self, Error> {
+        if scenario.price_model != ScreenEntryPriceModel::ReferenceProxy
+            || !receipt(&account.source_ref)
+            || account.registered_at_ms == 0
+            || account.registered_at_ms > request.run_as_of_ms
+            || account.initial_balance <= Decimal::ZERO
+        {
+            return Err(Error::InvalidScreen);
+        }
+        let resolution = EntryResolution::new(scenario.clone(), request.run_as_of_ms)?;
+        let mut archive = ArchiveState::new(dataset, request)?;
+        archive.register_entry_scenario(scenario);
+        Ok(Self {
+            archive,
+            account,
+            resolution,
+            pending: None,
+            open: None,
+        })
+    }
+
+    pub(crate) fn header(&self) -> &ScreenArchiveHeader {
+        self.archive.header()
+    }
+
+    pub(crate) fn account(&self) -> &ScreenArchiveAccountScenario {
+        &self.account
+    }
+
+    pub(crate) fn open_position(&self) -> Option<&ScreenArchivePositionResolution> {
+        self.open.as_ref()
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        input: ScreenArchivePositionInput<'_>,
+    ) -> Result<ScreenArchivePositionObservation, Error> {
+        if self.pending.is_some() {
+            return Err(Error::InvalidScreen);
+        }
+        let exposure = if self.open.is_some() {
+            TrendExposure::Unknown
+        } else {
+            TrendExposure::Flat
+        };
+        let candidate = self.archive.observe(ScreenArchiveInput {
+            expected_start_ms: input.expected_start_ms,
+            costs: input.costs,
+            exposure,
+        })?;
+        self.resolution.check_next(candidate.row.decision_at_ms)?;
+        let sizing = if candidate.row.candidate.is_some() {
+            if self.open.is_some() {
+                return Err(Error::InvalidScreen);
+            }
+            let capital = flat_capital(&self.account, candidate.row.decision_at_ms);
+            let report = size::evaluate(ScreenSizingRequest {
+                candidate: ScreenSizingCandidate::Archive {
+                    header: self.archive.header(),
+                    row: &candidate,
+                },
+                spec: input.spec,
+                terms: input.terms,
+                capital: Some(&capital),
+            })?;
+            if report.disposition == ScreenSizingDisposition::ConditionalQuantity {
+                self.resolution.accept(&candidate.row)?;
+                self.pending = Some(report.clone());
+            }
+            Some(report)
+        } else {
+            None
+        };
+        Ok(ScreenArchivePositionObservation {
+            account: self.account.clone(),
+            capital_assumption: CAPITAL_ASSUMPTION,
+            model_version: "F1-screen-archive-position-candidate-assumed-v1",
+            candidate,
+            sizing,
+            pending: self.pending.is_some(),
+            position_unresolved: self.open.is_some(),
+            confirmation_eligible: false,
+        })
+    }
+
+    pub(crate) fn resolve(
+        &mut self,
+        as_of_ms: u64,
+    ) -> Result<ScreenArchivePositionResolution, Error> {
+        if self.open.is_some() || as_of_ms > self.archive.header().request.run_as_of_ms {
+            return Err(Error::InvalidScreen);
+        }
+        let sizing = self.pending.as_ref().ok_or(Error::InvalidScreen)?;
+        let archive_candidate = sizing
+            .archive_candidate
+            .as_ref()
+            .ok_or(Error::InvalidScreen)?
+            .clone();
+        let entry = self.resolution.resolve(ScreenEntryInput {
+            as_of_ms,
+            price: None,
+        })?;
+        let position = if entry.outcome == ScreenEntryOutcome::Conditional {
+            Some(open_geometry(sizing, &entry)?)
+        } else {
+            None
+        };
+        let report = ScreenArchivePositionResolution {
+            account: self.account.clone(),
+            capital_assumption: CAPITAL_ASSUMPTION,
+            model_version: "F1-screen-archive-position-assumed-v1",
+            entry: ScreenArchiveEntryReport {
+                model_version: "F1-screen-archive-entry-assumed-v1",
+                archive_candidate,
+                entry,
+                confirmation_eligible: false,
+            },
+            sizing: sizing.clone(),
+            position,
+            confirmation_eligible: false,
+        };
+        if report.entry.entry.outcome != ScreenEntryOutcome::Pending {
+            self.pending = None;
+        }
+        if report.position.is_some() {
+            self.open = Some(report.clone());
+        }
+        Ok(report)
+    }
+}

@@ -125,3 +125,9 @@ pub use simulation::entity::screen::{
     ScreenSizingReport, ScreenSizingRequest, ScreenSizingSpecProof, ScreenSizingUnknown,
     ScreenTermProof,
 };
+
+pub use bootstrap::{ScreenArchivePositionSession, create_screen_archive_positions};
+pub use simulation::entity::screen::{
+    ScreenArchiveAccountScenario, ScreenArchivePositionInput, ScreenArchivePositionObservation,
+    ScreenArchivePositionResolution,
+};
