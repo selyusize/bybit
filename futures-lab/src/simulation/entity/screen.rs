@@ -65,3 +65,12 @@ pub use funding::{
     ScreenArchiveFundingCashRange, ScreenArchiveFundingExposure, ScreenArchiveFundingMarkBar,
     ScreenArchiveFundingReport, ScreenArchiveFundingVariant, ScreenArchiveUnexpectedFunding,
 };
+
+mod exit;
+
+pub use exit::{
+    ScreenArchiveChannelEvidence, ScreenArchiveExitAction, ScreenArchiveExitPriceModel,
+    ScreenArchiveExitReason, ScreenArchiveExitReport, ScreenArchiveExitScenario,
+    ScreenArchiveExitStatus, ScreenArchiveExitUnpriced, ScreenArchiveExitVariant,
+    ScreenArchiveTriggerWindow,
+};

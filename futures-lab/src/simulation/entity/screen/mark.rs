@@ -1,7 +1,7 @@
 use super::{
-    ScreenArchivePositionResolution, ScreenArchiveReport, ScreenArchiveSource,
-    ScreenArchiveUnknown, ScreenBarReport, ScreenBarRequest, ScreenLiquidation, ScreenOpenPosition,
-    ScreenStatus, screen, size,
+    ScreenArchiveExitReason, ScreenArchivePositionResolution, ScreenArchiveReport,
+    ScreenArchiveSource, ScreenArchiveTriggerWindow, ScreenArchiveUnknown, ScreenBarReport,
+    ScreenBarRequest, ScreenLiquidation, ScreenOpenPosition, ScreenStatus, screen, size,
 };
 use crate::{
     Error,
@@ -47,6 +47,7 @@ pub enum ScreenArchiveMarkVariantStatus {
 pub struct ScreenArchiveMarkVariant {
     pub status: ScreenArchiveMarkVariantStatus,
     pub first_conditional_trigger_start_ms: Option<u64>,
+    pub first_trigger_window: Option<ScreenArchiveTriggerWindow>,
     pub bar: Option<ScreenBarReport>,
 }
 
@@ -78,8 +79,8 @@ pub(super) struct ArchiveMarkState {
     interval: CandleInterval,
     unknown_bar_count: u64,
     unknown_bar_ms: u64,
-    f1_trigger_start_ms: Option<u64>,
-    f2_trigger_start_ms: Option<u64>,
+    f1_trigger: Option<ScreenArchiveTriggerWindow>,
+    f2_trigger: Option<ScreenArchiveTriggerWindow>,
 }
 
 pub(super) struct MarkSlice<'a> {
@@ -156,12 +157,13 @@ fn variant(
     row: &MarkSlice<'_>,
     position: &ScreenOpenPosition,
     bar: Option<&Candle>,
-    first_trigger: &mut Option<u64>,
+    first_trigger: &mut Option<ScreenArchiveTriggerWindow>,
     available: bool,
 ) -> Result<ScreenArchiveMarkVariant, Error> {
     let mut result = ScreenArchiveMarkVariant {
         status: ScreenArchiveMarkVariantStatus::Unobserved,
-        first_conditional_trigger_start_ms: *first_trigger,
+        first_conditional_trigger_start_ms: first_trigger.map(|w| w.start_ms),
+        first_trigger_window: *first_trigger,
         bar: None,
     };
     if !available {
@@ -220,8 +222,13 @@ fn variant(
         0 => result.status = ScreenArchiveMarkVariantStatus::NoTrigger,
         2 => {
             result.status = ScreenArchiveMarkVariantStatus::FirstConditionalTrigger;
-            *first_trigger = Some(row.start);
-            result.first_conditional_trigger_start_ms = *first_trigger;
+            *first_trigger = Some(ScreenArchiveTriggerWindow {
+                start_ms: row.start,
+                end_exclusive_ms: row.end,
+                reason: ScreenArchiveExitReason::MarkPath,
+            });
+            result.first_conditional_trigger_start_ms = Some(row.start);
+            result.first_trigger_window = *first_trigger;
         }
         _ => return Err(Error::InvalidScreen),
     }
@@ -236,13 +243,36 @@ impl ArchiveMarkState {
             interval,
             unknown_bar_count: 0,
             unknown_bar_ms: 0,
-            f1_trigger_start_ms: None,
-            f2_trigger_start_ms: None,
+            f1_trigger: None,
+            f2_trigger: None,
         }
     }
 
-    pub(super) fn trigger_windows(&self) -> (Option<u64>, Option<u64>) {
-        (self.f1_trigger_start_ms, self.f2_trigger_start_ms)
+    pub(super) fn trigger_windows(
+        &self,
+    ) -> (
+        Option<ScreenArchiveTriggerWindow>,
+        Option<ScreenArchiveTriggerWindow>,
+    ) {
+        (self.f1_trigger, self.f2_trigger)
+    }
+
+    pub(super) fn record_timed_exit(
+        &mut self,
+        f1: Option<ScreenArchiveTriggerWindow>,
+        f2: Option<ScreenArchiveTriggerWindow>,
+    ) -> Result<(), Error> {
+        if (f1.is_some() && self.f1_trigger.is_some())
+            || (f2.is_some() && self.f2_trigger.is_some())
+            || [f1, f2].into_iter().flatten().any(|w| {
+                w.start_ms >= w.end_exclusive_ms || w.reason == ScreenArchiveExitReason::MarkPath
+            })
+        {
+            return Err(Error::InvalidScreen);
+        }
+        self.f1_trigger = self.f1_trigger.or(f1);
+        self.f2_trigger = self.f2_trigger.or(f2);
+        Ok(())
     }
 
     pub(super) fn observe(
@@ -290,8 +320,8 @@ impl ArchiveMarkState {
             .unknown_bar_ms
             .checked_add(if gap.is_some() { end - start } else { 0 })
             .ok_or(Error::Arithmetic)?;
-        let mut f1_start = self.f1_trigger_start_ms;
-        let mut f2_start = self.f2_trigger_start_ms;
+        let mut f1_start = self.f1_trigger;
+        let mut f2_start = self.f2_trigger;
         let f1 = variant(open, row, position, bar, &mut f1_start, true)?;
         let mut f2_position = position.clone();
         f2_position.profit = open
@@ -312,8 +342,8 @@ impl ArchiveMarkState {
         self.next_start_ms = end;
         self.unknown_bar_count = unknown_bar_count;
         self.unknown_bar_ms = unknown_bar_ms;
-        self.f1_trigger_start_ms = f1_start;
-        self.f2_trigger_start_ms = f2_start;
+        self.f1_trigger = f1_start;
+        self.f2_trigger = f2_start;
         Ok(ScreenArchiveMarkReport {
             model_version: match self.interval {
                 CandleInterval::Hour => "F1-F2-screen-archive-hour-position-path-assumed-v1",

@@ -1,7 +1,8 @@
 use super::{
-    ScreenCandidateInput, ScreenCandidateReport, ScreenCosts, ScreenEntryInput, ScreenEntryOutcome,
-    ScreenEntryPriceModel, ScreenEntryReport, ScreenEntryScenario, ScreenLatency,
-    candidate::CandidateState, entry::EntryResolution, screen::receipt,
+    ScreenArchiveExitScenario, ScreenCandidateInput, ScreenCandidateReport, ScreenCosts,
+    ScreenEntryInput, ScreenEntryOutcome, ScreenEntryPriceModel, ScreenEntryReport,
+    ScreenEntryScenario, ScreenLatency, candidate::CandidateState, entry::EntryResolution,
+    screen::receipt,
 };
 use crate::{
     Error,
@@ -75,6 +76,8 @@ pub struct ScreenArchiveHeader {
     pub minute_clock: Option<ScreenArchiveMinuteClock>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub funding_clock: Option<ScreenArchiveFundingClock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_scenario: Option<ScreenArchiveExitScenario>,
     pub confirmation_eligible: bool,
 }
 
@@ -289,6 +292,7 @@ impl<'a> ArchiveState<'a> {
                 entry_scenario: None,
                 minute_clock: None,
                 funding_clock: None,
+                exit_scenario: None,
                 confirmation_eligible: false,
             },
             exclusions: &spec.exclusions,
@@ -307,6 +311,20 @@ impl<'a> ArchiveState<'a> {
 
     pub(super) fn register_entry_scenario(&mut self, scenario: ScreenEntryScenario) {
         self.header.entry_scenario = Some(scenario);
+    }
+
+    pub(super) fn register_exit_scenario(
+        &mut self,
+        scenario: ScreenArchiveExitScenario,
+    ) -> Result<(), Error> {
+        if !receipt(&scenario.source_ref)
+            || scenario.registered_at_ms == 0
+            || scenario.registered_at_ms > self.header.request.run_as_of_ms
+        {
+            return Err(Error::InvalidScreen);
+        }
+        self.header.exit_scenario = Some(scenario);
+        Ok(())
     }
 
     pub(super) fn register_minute_clock(
@@ -432,6 +450,31 @@ impl<'a> ArchiveState<'a> {
             }),
             unknown: None,
         })
+    }
+
+    pub(super) fn holding_reference(&self, deadline_ms: u64) -> Result<Projection, Error> {
+        let end = deadline_ms / HOUR_MS * HOUR_MS;
+        let start = end.checked_sub(HOUR_MS).ok_or(Error::Arithmetic)?;
+        if deadline_ms - end >= 2_000
+            || start < self.header.request.start_ms
+            || end > self.header.request.end_exclusive_ms
+        {
+            return Ok(unknown(ScreenArchiveUnknown::MissingFromSnapshot));
+        }
+        if self
+            .exclusions
+            .iter()
+            .any(|r| start < r.end_exclusive_ms && r.start_ms < end)
+        {
+            return Ok(unknown(ScreenArchiveUnknown::Excluded));
+        }
+        project(
+            self.contract.get(&start).map(Vec::as_slice),
+            CandleKind::Contract,
+            end.checked_add(self.header.request.clock.contract_delay_ms)
+                .ok_or(Error::Arithmetic)?,
+            deadline_ms,
+        )
     }
 
     pub(super) fn funding_mark_projection(

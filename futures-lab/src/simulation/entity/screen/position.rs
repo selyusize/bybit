@@ -1,12 +1,13 @@
 use super::{
-    ScreenArchiveEntryReport, ScreenArchiveFundingClock, ScreenArchiveFundingReport,
-    ScreenArchiveHeader, ScreenArchiveInput, ScreenArchiveMinuteClock, ScreenArchiveReport,
-    ScreenArchiveRequest, ScreenArchiveUnexpectedFunding, ScreenCosts, ScreenEntryInput,
-    ScreenEntryOutcome, ScreenEntryPriceModel, ScreenEntryScenario, ScreenOpenPosition,
-    ScreenSizingCandidate, ScreenSizingCapital, ScreenSizingDisposition, ScreenSizingReport,
-    ScreenSizingRequest,
+    ScreenArchiveEntryReport, ScreenArchiveExitReport, ScreenArchiveExitScenario,
+    ScreenArchiveFundingClock, ScreenArchiveFundingReport, ScreenArchiveHeader, ScreenArchiveInput,
+    ScreenArchiveMinuteClock, ScreenArchiveReport, ScreenArchiveRequest,
+    ScreenArchiveUnexpectedFunding, ScreenCosts, ScreenEntryInput, ScreenEntryOutcome,
+    ScreenEntryPriceModel, ScreenEntryScenario, ScreenOpenPosition, ScreenSizingCandidate,
+    ScreenSizingCapital, ScreenSizingDisposition, ScreenSizingReport, ScreenSizingRequest,
     archive::ArchiveState,
     entry::EntryResolution,
+    exit,
     funding::ArchiveFundingState,
     mark::{ArchiveMarkState, MarkSlice, ScreenArchiveMarkReport, hourly_candle},
     screen::receipt,
@@ -64,6 +65,8 @@ pub struct ScreenArchivePositionObservation {
     pub next_funding_settlement_ms: Option<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unexpected_funding: Vec<ScreenArchiveUnexpectedFunding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit: Option<ScreenArchiveExitReport>,
     pub pending: bool,
     pub position_unresolved: bool,
     pub confirmation_eligible: bool,
@@ -159,6 +162,7 @@ impl<'a> ArchivePositionState<'a> {
         account: ScreenArchiveAccountScenario,
         minute_clock: Option<ScreenArchiveMinuteClock>,
         funding_clock: Option<ScreenArchiveFundingClock>,
+        exit_scenario: Option<ScreenArchiveExitScenario>,
     ) -> Result<Self, Error> {
         if scenario.price_model != ScreenEntryPriceModel::ReferenceProxy
             || !receipt(&account.source_ref)
@@ -176,6 +180,9 @@ impl<'a> ArchivePositionState<'a> {
         }
         if let Some(clock) = funding_clock {
             archive.register_funding_clock(dataset, clock)?;
+        }
+        if let Some(scenario) = exit_scenario {
+            archive.register_exit_scenario(scenario)?;
         }
         Ok(Self {
             archive,
@@ -290,6 +297,20 @@ impl<'a> ArchivePositionState<'a> {
             (None, None) => None,
             _ => return Err(Error::InvalidScreen),
         };
+        let exit = match (
+            &self.open,
+            &mut self.mark,
+            &self.archive.header().exit_scenario,
+        ) {
+            (Some(open), Some(mark), Some(scenario)) => Some(exit::evaluate(
+                open,
+                &candidate,
+                mark,
+                scenario,
+                &self.archive,
+            )?),
+            _ => None,
+        };
         let funding_clock = self.archive.header().funding_clock.clone();
         let (funding, next_funding_settlement_ms, unexpected_funding) =
             match (&self.open, &self.mark, &mut self.funding) {
@@ -325,6 +346,7 @@ impl<'a> ArchivePositionState<'a> {
             funding,
             next_funding_settlement_ms,
             unexpected_funding,
+            exit,
             pending: self.pending.is_some(),
             position_unresolved: self.open.is_some(),
             confirmation_eligible: false,

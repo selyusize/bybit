@@ -790,6 +790,13 @@ enum MarkCase {
     FundingFutureRate,
     FundingDelayed,
     FundingMinute,
+    Channel,
+    ChannelEquality,
+    ChannelGap,
+    ChannelF2Prior,
+    ChannelFunding,
+    ChannelHolding,
+    ChannelHoldingMissing,
 }
 
 fn archive_mark_fixture(
@@ -808,12 +815,18 @@ fn archive_mark_fixture(
     let dir = tempfile::tempdir().unwrap();
     let partition = DatasetPartition::Preparation;
     std::fs::create_dir(dir.path().join(partition.path_name())).unwrap();
-    let hours = if matches!(case, MarkCase::HoldingBoundary) {
+    let hours = if matches!(
+        case,
+        MarkCase::HoldingBoundary | MarkCase::ChannelHolding | MarkCase::ChannelHoldingMissing
+    ) {
         192
     } else {
         24
     };
-    let snapshot = if matches!(case, MarkCase::HoldingBoundary) {
+    let snapshot = if matches!(
+        case,
+        MarkCase::HoldingBoundary | MarkCase::ChannelHolding | MarkCase::ChannelHoldingMissing
+    ) {
         ABASE + (hours + 6) * HOUR
     } else {
         SNAPSHOT
@@ -824,19 +837,27 @@ fn archive_mark_fixture(
             (21, PositionSide::Long)=>("107","103","106"),
             (20, PositionSide::Short)=>("95","94","94"),
             (21, PositionSide::Short)=>("94","90","92"),
+            (22, PositionSide::Long) if matches!(case,MarkCase::Channel|MarkCase::ChannelF2Prior|MarkCase::ChannelFunding)=>("100","97","98"),
+            (22, PositionSide::Short) if matches!(case,MarkCase::Channel|MarkCase::ChannelF2Prior|MarkCase::ChannelFunding)=>("109","100","108"),
+            (22, PositionSide::Long) if matches!(case,MarkCase::ChannelEquality)=>("100","99","99"),
+            (22, PositionSide::Short) if matches!(case,MarkCase::ChannelEquality)=>("101","90","101"),
+            (23, PositionSide::Long) if matches!(case,MarkCase::ChannelGap)=>("100","97","98"),
+            (189, PositionSide::Long) if matches!(case,MarkCase::ChannelHolding)=>("100","97","98"),
             _=>("101","99","100"),
         };
         [false,true].into_iter().filter_map(move |mark|{
-            if i==22 && (matches!(case, MarkCase::ExcludedHour | MarkCase::MinutesExcluded) || (mark && matches!(case, MarkCase::MissingHour | MarkCase::FundingMissingMark)) || (!mark && matches!(case, MarkCase::ContractGap))) {
+            if (i==188 && !mark && matches!(case,MarkCase::ChannelHoldingMissing)) || i==22 && (matches!(case, MarkCase::ExcludedHour | MarkCase::MinutesExcluded) || (mark && matches!(case, MarkCase::MissingHour | MarkCase::FundingMissingMark)) || (!mark && matches!(case, MarkCase::ContractGap | MarkCase::ChannelGap))) {
                 return None;
             }
             let (o,h,l,c)=if mark && !matches!(case, MarkCase::Normal) {
                 match i {
                     21 if side == PositionSide::Short => ("92","105","75","92"),
                     21 => ("106","115","90","106"),
-                    189.. if matches!(case, MarkCase::HoldingBoundary) => ("104","114","90","104"),
-                    22.. if matches!(case, MarkCase::HoldingBoundary) => ("104","105","103","104"),
+                    189.. if matches!(case, MarkCase::HoldingBoundary | MarkCase::ChannelHolding | MarkCase::ChannelHoldingMissing) => ("104","114","90","104"),
+                    22.. if matches!(case, MarkCase::HoldingBoundary | MarkCase::ChannelHolding | MarkCase::ChannelHoldingMissing) => ("104","105","103","104"),
                     22 if matches!(case, MarkCase::Funding | MarkCase::FundingLate | MarkCase::FundingMissingMark | MarkCase::FundingNegative | MarkCase::FundingConflict | MarkCase::FundingFutureRate | MarkCase::FundingDelayed | MarkCase::FundingMinute) => if side == PositionSide::Long { ("104","108","102","105") } else { ("94","95","92","94") },
+                    22 if matches!(case,MarkCase::ChannelF2Prior) => if side==PositionSide::Long {("104","114","102","110")} else {("94","95","73","80")},
+                    22 if matches!(case,MarkCase::Channel|MarkCase::ChannelEquality|MarkCase::ChannelGap|MarkCase::ChannelFunding) => if side==PositionSide::Long {("104","108","102","105")} else {("94","95","92","94")},
                     22 if side == PositionSide::Short => ("94","103","73","94"),
                     22 if matches!(case, MarkCase::QuietThenGap) => ("104","108","102","105"),
                     22 if matches!(case, MarkCase::F2ProfitOnly) => ("104","114","102","110"),
@@ -922,6 +943,7 @@ fn archive_mark_fixture(
                 | MarkCase::FundingFutureRate
                 | MarkCase::FundingDelayed
                 | MarkCase::FundingMinute
+                | MarkCase::ChannelFunding
         );
         let at = ASIGNAL
             + i * if matches!(case, MarkCase::FundingDelayed) {
@@ -2454,4 +2476,380 @@ fn actual_unscheduled_settlement_is_flagged_once_not_silently_added_to_expected_
             .unexpected_funding
             .is_empty()
     );
+}
+
+#[test]
+fn archive_channel_exit_is_delayed_priced_proxy_and_prevents_repeated_mark_exit() {
+    use futures_lab::{
+        ScreenArchiveExitPriceModel, ScreenArchiveExitReason, ScreenArchiveExitScenario,
+        ScreenArchiveExitStatus, ScreenArchiveMarkVariantStatus,
+        create_screen_archive_exit_positions,
+    };
+    let (data, config, scenario) = archive_mark_fixture(PositionSide::Long, MarkCase::Channel);
+    let exit = ScreenArchiveExitScenario {
+        source_ref: "close-proxy".into(),
+        registered_at_ms: config.run_as_of_ms,
+        price_model: ScreenArchiveExitPriceModel::ContractCloseReferenceProxy,
+    };
+    let (cost, spec, terms) = archive_position_inputs();
+    let mut session = create_screen_archive_exit_positions(
+        &data,
+        config,
+        scenario,
+        account("100"),
+        None,
+        None,
+        exit.clone(),
+    )
+    .unwrap();
+    assert_eq!(session.header().exit_scenario.as_ref(), Some(&exit));
+    assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+    let open = session.resolve(ASIGNAL + 400).unwrap().position.unwrap();
+    let first = observe_archive_mark(&mut session, ASIGNAL, &terms);
+    assert_eq!(
+        first.exit.as_ref().unwrap().f1.status,
+        ScreenArchiveExitStatus::NoConditionalExit
+    );
+    let row = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms);
+    let report = row.exit.unwrap();
+    assert!(report.channel_crossed.unwrap());
+    let f = report.f1;
+    assert_eq!(f.status, ScreenArchiveExitStatus::FirstConditionalExit);
+    let action = f.action.unwrap();
+    assert_eq!(action.window.reason, ScreenArchiveExitReason::Channel);
+    assert_eq!(action.window.start_ms, ASIGNAL + 2 * HOUR + 150);
+    assert_eq!(action.earliest_proxy_fill_ms, ASIGNAL + 2 * HOUR + 400);
+    assert_eq!(action.reference_price, Some(d("98")));
+    let cash = action.cash.unwrap();
+    assert_eq!(cash.proxy_exit_price, d("97.95"));
+    assert_eq!(
+        cash.gross_pnl,
+        open.quantity * (d("97.95") - open.entry_price)
+    );
+    assert!(!report.execution_verified);
+    assert!(row.position_unresolved);
+    let after = observe_archive_mark(&mut session, ASIGNAL + 2 * HOUR, &terms);
+    assert_eq!(
+        after.mark_path.unwrap().f1.status,
+        ScreenArchiveMarkVariantStatus::AfterConditionalTrigger
+    );
+    assert!(after.exit.unwrap().f1.action.is_none());
+    assert_eq!(
+        session.open_position().unwrap().position.as_ref(),
+        Some(&open)
+    );
+}
+
+#[test]
+fn channel_is_strict_and_gap_resets_exit_window_and_short_reverses_cash() {
+    use futures_lab::{
+        ScreenArchiveExitPriceModel, ScreenArchiveExitScenario, ScreenArchiveExitStatus,
+        create_screen_archive_exit_positions,
+    };
+    for (side, case) in [
+        (PositionSide::Long, MarkCase::ChannelEquality),
+        (PositionSide::Long, MarkCase::ChannelGap),
+        (PositionSide::Short, MarkCase::Channel),
+    ] {
+        let (data, config, scenario) = archive_mark_fixture(side, case);
+        let exit = ScreenArchiveExitScenario {
+            source_ref: "close-proxy".into(),
+            registered_at_ms: config.run_as_of_ms,
+            price_model: ScreenArchiveExitPriceModel::ContractCloseReferenceProxy,
+        };
+        let (cost, spec, terms) = archive_position_inputs();
+        let mut session = create_screen_archive_exit_positions(
+            &data,
+            config,
+            scenario,
+            account("100"),
+            None,
+            None,
+            exit,
+        )
+        .unwrap();
+        assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+        let open = session.resolve(ASIGNAL + 400).unwrap().position.unwrap();
+        observe_archive_mark(&mut session, ASIGNAL, &terms);
+        let row = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms)
+            .exit
+            .unwrap();
+        match case {
+            MarkCase::ChannelEquality => {
+                assert_eq!(row.channel_crossed, Some(false));
+                assert_eq!(row.f1.status, ScreenArchiveExitStatus::NoConditionalExit);
+            }
+            MarkCase::ChannelGap => {
+                assert!(row.channel_crossed.is_none());
+                let next = observe_archive_mark(&mut session, ASIGNAL + 2 * HOUR, &terms)
+                    .exit
+                    .unwrap();
+                assert!(next.channel_crossed.is_none());
+                assert!(next.channel.unwrap().previous_low.is_none());
+                assert!(next.f1.action.is_none());
+            }
+            _ => {
+                assert_eq!(row.channel_crossed, Some(true));
+                let cash = row.f1.action.unwrap().cash.unwrap();
+                assert_eq!(cash.proxy_exit_price, d("108.06"));
+                assert_eq!(
+                    cash.gross_pnl,
+                    open.quantity * (open.entry_price - d("108.06"))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn conditional_mark_profit_has_priority_for_f2_while_f1_can_exit_channel() {
+    use futures_lab::{
+        ScreenArchiveExitPriceModel, ScreenArchiveExitReason, ScreenArchiveExitScenario,
+        ScreenArchiveExitStatus, ScreenArchiveMarkVariantStatus,
+        create_screen_archive_exit_positions,
+    };
+    let (data, config, scenario) =
+        archive_mark_fixture(PositionSide::Long, MarkCase::ChannelF2Prior);
+    let exit = ScreenArchiveExitScenario {
+        source_ref: "close-proxy".into(),
+        registered_at_ms: config.run_as_of_ms,
+        price_model: ScreenArchiveExitPriceModel::ContractCloseReferenceProxy,
+    };
+    let (cost, spec, terms) = archive_position_inputs();
+    let mut session = create_screen_archive_exit_positions(
+        &data,
+        config,
+        scenario,
+        account("100"),
+        None,
+        None,
+        exit,
+    )
+    .unwrap();
+    assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+    session.resolve(ASIGNAL + 400).unwrap();
+    observe_archive_mark(&mut session, ASIGNAL, &terms);
+    let row = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms);
+    let mark = row.mark_path.unwrap();
+    assert_eq!(mark.f1.status, ScreenArchiveMarkVariantStatus::NoTrigger);
+    assert_eq!(
+        mark.f2.status,
+        ScreenArchiveMarkVariantStatus::FirstConditionalTrigger
+    );
+    let exit = row.exit.unwrap();
+    assert_eq!(
+        exit.f1.action.unwrap().window.reason,
+        ScreenArchiveExitReason::Channel
+    );
+    assert_eq!(
+        exit.f2.status,
+        ScreenArchiveExitStatus::PriorConditionalExit
+    );
+    assert_eq!(
+        exit.f2.first_trigger.unwrap().reason,
+        ScreenArchiveExitReason::MarkPath
+    );
+    assert!(exit.f2.action.is_none());
+}
+
+#[test]
+fn holding_timer_is_prior_to_later_channel_and_only_uses_known_pre_timer_reference() {
+    use futures_lab::{
+        ScreenArchiveExitPriceModel, ScreenArchiveExitReason, ScreenArchiveExitScenario,
+        ScreenArchiveMarkGapReason, create_screen_archive_exit_positions,
+    };
+    let (data, config, scenario) =
+        archive_mark_fixture(PositionSide::Long, MarkCase::ChannelHolding);
+    let exit = ScreenArchiveExitScenario {
+        source_ref: "timer".into(),
+        registered_at_ms: config.run_as_of_ms,
+        price_model: ScreenArchiveExitPriceModel::ContractCloseReferenceProxy,
+    };
+    let (cost, spec, terms) = archive_position_inputs();
+    let mut session = create_screen_archive_exit_positions(
+        &data,
+        config,
+        scenario,
+        account("100"),
+        None,
+        None,
+        exit,
+    )
+    .unwrap();
+    assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+    session.resolve(ASIGNAL + 400).unwrap();
+    for i in 21..189 {
+        let row = observe_archive_mark(&mut session, ABASE + i * HOUR, &terms);
+        assert!(row.exit.unwrap().f1.action.is_none());
+    }
+    let row = observe_archive_mark(&mut session, ABASE + 189 * HOUR, &terms);
+    assert_eq!(
+        row.mark_path.unwrap().unknown_interval.unwrap().reason,
+        ScreenArchiveMarkGapReason::HoldingBoundaryUnmodeled
+    );
+    let exit = row.exit.unwrap();
+    assert!(exit.holding_due);
+    assert_eq!(exit.channel_crossed, Some(true));
+    let a = exit.f1.action.unwrap();
+    assert_eq!(a.window.reason, ScreenArchiveExitReason::Holding);
+    assert_eq!(a.window.start_ms, ASIGNAL + 168 * HOUR + 400);
+    assert_eq!(a.earliest_proxy_fill_ms, ASIGNAL + 168 * HOUR + 650);
+    assert!(a.unpriced.is_none());
+    assert_eq!(a.reference_price, Some(d("100")));
+    assert_eq!(a.cash.as_ref().unwrap().proxy_exit_price, d("99.95"));
+    assert_eq!(
+        a.reference_source.as_ref().unwrap().record.effective_at_ms,
+        ASIGNAL + 168 * HOUR
+    );
+    assert!(a.reference_source.as_ref().unwrap().modeled_available_at_ms < a.window.start_ms);
+    assert!(
+        observe_archive_mark(&mut session, ABASE + 190 * HOUR, &terms)
+            .exit
+            .unwrap()
+            .f1
+            .action
+            .is_none()
+    );
+}
+
+#[test]
+fn funding_boundary_uses_timed_exit_window_not_full_hour_and_no_second_exit() {
+    use futures_lab::{
+        ScreenArchiveExitPriceModel, ScreenArchiveExitReason, ScreenArchiveExitScenario,
+        ScreenArchiveFundingClock, ScreenArchiveFundingExposure,
+        create_screen_archive_exit_positions,
+    };
+    let (data, config, scenario) =
+        archive_mark_fixture(PositionSide::Long, MarkCase::ChannelFunding);
+    let exit = ScreenArchiveExitScenario {
+        source_ref: "close-proxy".into(),
+        registered_at_ms: config.run_as_of_ms,
+        price_model: ScreenArchiveExitPriceModel::ContractCloseReferenceProxy,
+    };
+    let funding = ScreenArchiveFundingClock {
+        scenario_id: "settled".into(),
+        registered_at_ms: config.run_as_of_ms,
+        rate_delay_ms: 100,
+    };
+    let (cost, spec, terms) = archive_position_inputs_with_interval(60);
+    let mut session = create_screen_archive_exit_positions(
+        &data,
+        config,
+        scenario,
+        account("100"),
+        None,
+        Some(funding),
+        exit,
+    )
+    .unwrap();
+    assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+    session.resolve(ASIGNAL + 400).unwrap();
+    observe_archive_mark(&mut session, ASIGNAL, &terms);
+    let row = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms);
+    let window = row.exit.unwrap().f1.action.unwrap().window;
+    assert_eq!(window.reason, ScreenArchiveExitReason::Channel);
+    assert_eq!(
+        row.funding[0].f1.exposure,
+        ScreenArchiveFundingExposure::ConditionalFull
+    );
+    let next = observe_archive_mark(&mut session, ASIGNAL + 2 * HOUR, &terms);
+    let f = &next.funding[0].f1;
+    assert_eq!(f.first_trigger_window, Some(window));
+    assert_eq!(
+        f.exposure,
+        ScreenArchiveFundingExposure::BoundaryInclusionUnknown
+    );
+    assert_eq!(f.conditional_cash_range.as_ref().unwrap().maximum, d("0"));
+    assert!(next.exit.unwrap().f1.action.is_none());
+    assert!(next.position_unresolved);
+}
+
+#[test]
+fn exit_scenario_requires_registration_and_can_intentionally_leave_channel_unpriced() {
+    use futures_lab::{
+        ScreenArchiveExitPriceModel, ScreenArchiveExitScenario, ScreenArchiveExitUnpriced,
+        create_screen_archive_exit_positions,
+    };
+    let (data, config, scenario) = archive_mark_fixture(PositionSide::Long, MarkCase::Channel);
+    let exit = ScreenArchiveExitScenario {
+        source_ref: "unpriced".into(),
+        registered_at_ms: config.run_as_of_ms,
+        price_model: ScreenArchiveExitPriceModel::Unpriced,
+    };
+    assert!(
+        create_screen_archive_exit_positions(
+            &data,
+            config.clone(),
+            scenario.clone(),
+            account("100"),
+            None,
+            None,
+            ScreenArchiveExitScenario {
+                registered_at_ms: config.run_as_of_ms + 1,
+                ..exit.clone()
+            }
+        )
+        .is_err()
+    );
+    let (cost, spec, terms) = archive_position_inputs();
+    let mut session = create_screen_archive_exit_positions(
+        &data,
+        config,
+        scenario,
+        account("100"),
+        None,
+        None,
+        exit,
+    )
+    .unwrap();
+    assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+    session.resolve(ASIGNAL + 400).unwrap();
+    observe_archive_mark(&mut session, ASIGNAL, &terms);
+    let row = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms);
+    let a = row.exit.unwrap().f1.action.unwrap();
+    assert_eq!(
+        a.unpriced,
+        Some(ScreenArchiveExitUnpriced::ScenarioUnpriced)
+    );
+    assert!(a.cash.is_none());
+}
+
+#[test]
+fn holding_without_known_pre_timer_reference_does_not_use_later_close() {
+    use futures_lab::{
+        ScreenArchiveExitPriceModel, ScreenArchiveExitScenario, ScreenArchiveExitUnpriced,
+        create_screen_archive_exit_positions,
+    };
+    let (data, config, scenario) =
+        archive_mark_fixture(PositionSide::Long, MarkCase::ChannelHoldingMissing);
+    let exit = ScreenArchiveExitScenario {
+        source_ref: "timer-missing".into(),
+        registered_at_ms: config.run_as_of_ms,
+        price_model: ScreenArchiveExitPriceModel::ContractCloseReferenceProxy,
+    };
+    let (cost, spec, terms) = archive_position_inputs();
+    let mut session = create_screen_archive_exit_positions(
+        &data,
+        config,
+        scenario,
+        account("100"),
+        None,
+        None,
+        exit,
+    )
+    .unwrap();
+    assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+    session.resolve(ASIGNAL + 400).unwrap();
+    for i in 21..189 {
+        observe_archive_mark(&mut session, ABASE + i * HOUR, &terms);
+    }
+    let row = observe_archive_mark(&mut session, ABASE + 189 * HOUR, &terms);
+    assert!(row.candidate.contract_source.is_some());
+    let a = row.exit.unwrap().f1.action.unwrap();
+    assert_eq!(
+        a.unpriced,
+        Some(ScreenArchiveExitUnpriced::TimerPriceUnknown)
+    );
+    assert!(a.cash.is_none());
+    assert!(a.reference_source.is_none());
 }

@@ -147,3 +147,11 @@ pub use simulation::entity::screen::{
     ScreenArchiveFundingMarkBar, ScreenArchiveFundingReport, ScreenArchiveFundingVariant,
     ScreenArchiveUnexpectedFunding,
 };
+
+pub use bootstrap::create_screen_archive_exit_positions;
+pub use simulation::entity::screen::{
+    ScreenArchiveChannelEvidence, ScreenArchiveExitAction, ScreenArchiveExitPriceModel,
+    ScreenArchiveExitReason, ScreenArchiveExitReport, ScreenArchiveExitScenario,
+    ScreenArchiveExitStatus, ScreenArchiveExitUnpriced, ScreenArchiveExitVariant,
+    ScreenArchiveTriggerWindow,
+};

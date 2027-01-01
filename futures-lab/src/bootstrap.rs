@@ -1052,7 +1052,7 @@ pub fn create_screen_archive_positions(
 ) -> Result<ScreenArchivePositionSession<'_>, Error> {
     Ok(ScreenArchivePositionSession {
         state: crate::simulation::entity::screen::ArchivePositionState::new(
-            dataset, request, scenario, account, None, None,
+            dataset, request, scenario, account, None, None, None,
         )?,
         failed: false,
     })
@@ -1072,6 +1072,7 @@ pub fn create_screen_archive_minute_positions(
             scenario,
             account,
             Some(minute_clock),
+            None,
             None,
         )?,
         failed: false,
@@ -1094,6 +1095,30 @@ pub fn create_screen_archive_funding_positions(
             account,
             minute_clock,
             Some(funding_clock),
+            None,
+        )?,
+        failed: false,
+    })
+}
+
+pub fn create_screen_archive_exit_positions(
+    dataset: &crate::VerifiedDataset,
+    request: crate::ScreenArchiveRequest,
+    scenario: crate::ScreenEntryScenario,
+    account: crate::ScreenArchiveAccountScenario,
+    minute_clock: Option<crate::ScreenArchiveMinuteClock>,
+    funding_clock: Option<crate::ScreenArchiveFundingClock>,
+    exit_scenario: crate::ScreenArchiveExitScenario,
+) -> Result<ScreenArchivePositionSession<'_>, Error> {
+    Ok(ScreenArchivePositionSession {
+        state: crate::simulation::entity::screen::ArchivePositionState::new(
+            dataset,
+            request,
+            scenario,
+            account,
+            minute_clock,
+            funding_clock,
+            Some(exit_scenario),
         )?,
         failed: false,
     })

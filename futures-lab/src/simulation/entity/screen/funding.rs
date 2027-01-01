@@ -1,6 +1,6 @@
 use super::{
-    ScreenArchivePositionResolution, ScreenArchiveSource, ScreenArchiveUnknown, ScreenOpenPosition,
-    archive::ArchiveState, mark::ArchiveMarkState,
+    ScreenArchivePositionResolution, ScreenArchiveSource, ScreenArchiveTriggerWindow,
+    ScreenArchiveUnknown, ScreenOpenPosition, archive::ArchiveState, mark::ArchiveMarkState,
 };
 use crate::{
     Error,
@@ -35,6 +35,7 @@ pub struct ScreenArchiveFundingCashRange {
 pub struct ScreenArchiveFundingVariant {
     pub exposure: ScreenArchiveFundingExposure,
     pub first_conditional_trigger_start_ms: Option<u64>,
+    pub first_trigger_window: Option<ScreenArchiveTriggerWindow>,
     pub conditional_cash_range: Option<ScreenArchiveFundingCashRange>,
 }
 
@@ -86,8 +87,7 @@ pub(super) struct ArchiveFundingState {
 
 fn variant(
     position: &ScreenOpenPosition,
-    trigger: Option<u64>,
-    interval: CandleInterval,
+    trigger: Option<ScreenArchiveTriggerWindow>,
     from: u64,
     through: u64,
     available: bool,
@@ -102,11 +102,8 @@ fn variant(
         ScreenArchiveFundingExposure::BeforeConditionalOpen
     } else if hold < from {
         ScreenArchiveFundingExposure::HoldingBoundaryUnmodeled
-    } else if let Some(trigger) = trigger.filter(|t| *t <= through) {
-        let end = trigger
-            .checked_add(interval.milliseconds())
-            .ok_or(Error::Arithmetic)?;
-        if end <= from {
+    } else if let Some(trigger) = trigger.filter(|t| t.start_ms <= through) {
+        if trigger.end_exclusive_ms <= from {
             ScreenArchiveFundingExposure::EarlierConditionalTriggerUnresolved
         } else {
             ScreenArchiveFundingExposure::BoundaryInclusionUnknown
@@ -121,7 +118,10 @@ fn variant(
     };
     Ok(ScreenArchiveFundingVariant {
         exposure,
-        first_conditional_trigger_start_ms: trigger.filter(|t| *t <= through),
+        first_conditional_trigger_start_ms: trigger
+            .filter(|t| t.start_ms <= through)
+            .map(|t| t.start_ms),
+        first_trigger_window: trigger.filter(|t| t.start_ms <= through),
         conditional_cash_range: None,
     })
 }
@@ -242,8 +242,8 @@ impl ArchiveFundingState {
                 minimum = None;
                 maximum = None;
             }
-            let mut f1 = variant(position, f1_trigger, interval, from, through, true)?;
-            let mut f2 = variant(position, f2_trigger, interval, from, through, f2_available)?;
+            let mut f1 = variant(position, f1_trigger, from, through, true)?;
+            let mut f2 = variant(position, f2_trigger, from, through, f2_available)?;
             price_range(&mut f1, position, rate.rate, minimum, maximum)?;
             price_range(&mut f2, position, rate.rate, minimum, maximum)?;
             reports.push(ScreenArchiveFundingReport {
