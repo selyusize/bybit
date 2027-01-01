@@ -11,6 +11,6 @@ impl<S: ReportSource> Fetcher<S> {
     }
 
     pub(crate) fn fetch(&self, query: Query<'_>) -> Result<ScreenWeeklyReport, Error> {
-        self.source.read(query.path)
+        self.source.read(query.path, query.fx_path)
     }
 }

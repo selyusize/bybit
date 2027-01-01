@@ -1,3 +1,9 @@
+mod conversion;
+pub(crate) use conversion::FxFile;
+pub use conversion::{
+    FxQuote, FxSale, FxScenario, RubInitialOutlay, RubLaneValue, RubPoint, RubScenarioReport,
+    RubWeek,
+};
 mod financial;
 mod period;
 pub use period::{EquityRange, PeriodKind, WeekLane, WeekStatus};

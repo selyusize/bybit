@@ -1,7 +1,7 @@
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(
-        "Использование: futures-lab goal|sizing SCENARIO_JSON; screen DATASET_ROOT SCENARIO_JSON JOURNAL_NDJSON; verify-screen|report JOURNAL_NDJSON"
+        "Использование: futures-lab goal|sizing SCENARIO_JSON; screen DATASET_ROOT SCENARIO_JSON JOURNAL_NDJSON; verify-screen JOURNAL_NDJSON; report JOURNAL_NDJSON [FX_SCENARIOS_JSON]"
     )]
     Usage,
     #[error("Не удалось прочитать файл сценария")]
@@ -140,6 +140,8 @@ pub enum Error {
     LimitsCapacity,
     #[error("Некорректные данные сценария исторического скрининга")]
     InvalidScreen,
+    #[error("Некорректный сценарий рублёвой конвертации или привязка к журналу")]
+    InvalidReportFx,
     #[error("Не удалось записать или открыть журнал скрининга (существующий файл не заменяется)")]
     ScreenJournalStorage,
     #[error("Нарушена целостность журнала скрининга")]

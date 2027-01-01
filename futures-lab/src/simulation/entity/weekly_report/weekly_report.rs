@@ -1,3 +1,4 @@
+use super::conversion::{FxFile, RubLaneValue, RubPoint, RubScenarioReport, RubWeek};
 use super::financial::{DrawdownState, EquityComponents, SampledDrawdown};
 use super::period::{EquityRange, PeriodKind, TARGET, WeekLane, WeekStatus};
 use super::statistics::WeeklyStatistics;
@@ -119,6 +120,8 @@ pub struct ScreenWeeklyReport {
     pub current_usdt: EquityPoint,
     pub current_rub: Option<EquityRange>,
     pub rub_unknown: &'static str,
+    pub rub_scenario_sha256: Option<String>,
+    pub rub_scenarios: Vec<RubScenarioReport>,
     pub target_fraction: Decimal,
     pub assumption: &'static str,
     pub screening_only: bool,
@@ -415,10 +418,86 @@ impl ReportState {
             current_usdt: self.current,
             current_rub: None,
             rub_unknown: "no_registered_conversion_and_external_costs",
+            rub_scenario_sha256: None,
+            rub_scenarios: Vec::new(),
             target_fraction: TARGET,
             assumption: "registered_scenario_only_sampled_equity_conditional_on_survival_not_executable_no_repricing_or_new_trades",
             screening_only: true,
             confirmation_eligible: false,
         })
+    }
+}
+
+impl ScreenWeeklyReport {
+    pub(crate) fn apply_fx(&mut self, input: FxFile, sha256: String) -> Result<(), Error> {
+        input.validate(
+            &self.journal.prefix_sha256,
+            self.range_start_ms,
+            self.run_as_of_ms,
+        )?;
+        let mut reports = Vec::with_capacity(input.scenarios.len());
+        for scenario in input.scenarios {
+            let initial_outlay = scenario.outlay(self.account.initial_balance)?;
+            let convert = |point: &EquityPoint| {
+                if point.source == EquitySource::RegisteredInitialBalance {
+                    RubPoint::initial(point.effective_at_ms, &initial_outlay)
+                } else {
+                    let mut converted = scenario.value(
+                        point.effective_at_ms,
+                        point.model_as_of_ms,
+                        point.f1.equity,
+                        point.f2.equity,
+                    );
+                    if self
+                        .f1
+                        .drawdown
+                        .possible_exhaustion_at_ms
+                        .is_some_and(|at| at <= point.effective_at_ms)
+                    {
+                        converted.f1 =
+                            RubLaneValue::unavailable("possible_usdt_capital_exhaustion");
+                    }
+                    if self
+                        .f2
+                        .drawdown
+                        .possible_exhaustion_at_ms
+                        .is_some_and(|at| at <= point.effective_at_ms)
+                    {
+                        converted.f2 =
+                            RubLaneValue::unavailable("possible_usdt_capital_exhaustion");
+                    }
+                    converted
+                }
+            };
+            let weeks = self
+                .weeks
+                .iter()
+                .map(|week| RubWeek {
+                    start_ms: week.start_ms,
+                    end_exclusive_ms: week.end_exclusive_ms,
+                    period: week.period,
+                    opening: convert(&week.opening),
+                    closing: convert(&week.closing),
+                })
+                .collect();
+            let current = convert(&self.current_usdt);
+            reports.push(RubScenarioReport {
+                declared_registered_no_later_than_start: scenario.registered_at_ms
+                    <= self.range_start_ms,
+                scenario,
+                initial_outlay,
+                weeks,
+                current,
+                external_costs_included: false,
+                tax_status: "before_tax",
+                assumption: "hypothetical_fx_on_same_usdt_journal_no_resizing_no_actual_conversion",
+                actual_fx_verified: false,
+                confirmation_eligible: false,
+            });
+        }
+        self.rub_scenario_sha256 = Some(sha256);
+        self.rub_scenarios = reports;
+        self.rub_unknown = "no_verified_actual_fx_and_external_costs";
+        Ok(())
     }
 }

@@ -79,10 +79,11 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> Result<CliReport, Er
                 })
                 .map(CliReport::Screen)
         }
-        [mode, path] if mode == "report" => {
+        [mode, path] | [mode, path, _] if mode == "report" => {
             read_weekly_report::Fetcher::new(screen_journal::LocalReportSource)
                 .fetch(read_weekly_report::Query {
                     path: std::path::Path::new(path),
+                    fx_path: args.get(2).map(std::path::Path::new),
                 })
                 .map(|report| CliReport::Weekly(Box::new(report)))
         }

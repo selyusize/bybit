@@ -4,15 +4,16 @@ use crate::{
     simulation::{
         entity::screen::ScreenArchiveOutcomeLane,
         entity::weekly_report::{
-            EquityComponents, EquityPoint, EquityRange, EquitySource, LaneEquity, Observation,
-            ReportState, ScreenWeeklyReport, verify_outcome,
+            EquityComponents, EquityPoint, EquityRange, EquitySource, FxFile, LaneEquity,
+            Observation, ReportState, ScreenWeeklyReport, verify_outcome,
         },
         port::screen_run::ReportSource,
     },
 };
 use rust_decimal::Decimal;
 use serde_json::Value;
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use std::{fs::File, io::Read, path::Path};
 
 pub(crate) struct LocalReportSource;
 
@@ -256,7 +257,7 @@ fn projection(
 }
 
 impl ReportSource for LocalReportSource {
-    fn read(&self, path: &Path) -> Result<ScreenWeeklyReport, Error> {
+    fn read(&self, path: &Path, fx_path: Option<&Path>) -> Result<ScreenWeeklyReport, Error> {
         let mut state = None;
         let mut account = Value::Null;
         let mut financial_scenario = Value::Null;
@@ -296,6 +297,21 @@ impl ReportSource for LocalReportSource {
             }
             Ok(())
         })?;
-        state.ok_or(Error::ScreenJournalIntegrity)?.finish(seal)
+        let mut report = state.ok_or(Error::ScreenJournalIntegrity)?.finish(seal)?;
+        if let Some(path) = fx_path {
+            const LIMIT: u64 = 4 * 1024 * 1024;
+            let file = File::open(path).map_err(|_| Error::ReadScenario)?;
+            let mut bytes = Vec::new();
+            file.take(LIMIT + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| Error::ReadScenario)?;
+            if bytes.len() as u64 > LIMIT {
+                return Err(Error::InvalidReportFx);
+            }
+            let input: FxFile =
+                serde_json::from_slice(&bytes).map_err(|_| Error::InvalidReportFx)?;
+            report.apply_fx(input, hex::encode(Sha256::digest(&bytes)))?;
+        }
+        Ok(report)
     }
 }

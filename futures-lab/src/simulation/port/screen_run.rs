@@ -14,5 +14,6 @@ pub(crate) trait Journal {
 }
 
 pub(crate) trait ReportSource {
-    fn read(&self, path: &Path) -> Result<crate::ScreenWeeklyReport, Error>;
+    fn read(&self, path: &Path, fx_path: Option<&Path>)
+    -> Result<crate::ScreenWeeklyReport, Error>;
 }

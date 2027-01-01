@@ -443,3 +443,254 @@ fn positive_and_negative_settled_funding_keep_recorded_sign_and_range() {
         );
     }
 }
+
+fn fx_quote(at: u64, rate: &str, fraction: &str, fixed: &str) -> Value {
+    json!({
+        "source_ref": "synthetic-fx-assumption",
+        "effective_at_ms": at,
+        "modeled_available_at_ms": at,
+        "rub_per_usdt": rate,
+        "fee_fraction": fraction,
+        "fixed_fee_rub": fixed
+    })
+}
+
+fn fx_input(journal: &Path) -> Value {
+    let report = report(journal);
+    json!({
+        "format": "screen-rub-fx-v1",
+        "journal_prefix_sha256": report["journal"]["prefix_sha256"],
+        "scenarios": [{
+            "scenario_id": "fixed-test",
+            "registered_at_ms": report["run_as_of_ms"],
+            "buy": fx_quote(BASE, "100", "0.01", "5"),
+            "sell": {"kind":"fixed","quote":fx_quote(BASE,"110","0.02","10")}
+        }]
+    })
+}
+
+fn report_fx(journal: &Path, input: &Value) -> Output {
+    let path = journal.with_file_name("fx.json");
+    fs::write(&path, serde_json::to_vec(input).unwrap()).unwrap();
+    run(&[journal, &path], "report")
+}
+
+#[test]
+fn fx_scenarios_value_existing_usdt_without_resizing() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = fixture(root.path(), 168, None);
+    let input = fx_input(&journal);
+    let result = report_fx(&journal, &input);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let r: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(r["current_rub"].is_null());
+    let scenario = &r["rub_scenarios"][0];
+    assert_eq!(scenario["initial_outlay"]["usdt"], "100");
+    assert_eq!(scenario["initial_outlay"]["gross_rub"], "10000");
+    assert_eq!(scenario["initial_outlay"]["fee_rub"], "105");
+    assert_eq!(scenario["initial_outlay"]["spent_rub"], "10105");
+    assert_eq!(
+        scenario["weeks"][0]["opening"]["f1"]["rub"]["minimum"],
+        "10105"
+    );
+    assert_eq!(scenario["current"]["f1"]["gross_rub"]["minimum"], "11000");
+    assert_eq!(
+        scenario["current"]["f1"]["conversion_fee_rub"]["maximum"],
+        "230"
+    );
+    assert_eq!(scenario["current"]["f1"]["rub"]["minimum"], "10770");
+    assert_eq!(
+        scenario["current"]["f1"]["fx_effect_rub"]["minimum"],
+        "1000"
+    );
+    assert_eq!(scenario["external_costs_included"], false);
+    assert_eq!(scenario["tax_status"], "before_tax");
+}
+
+#[test]
+fn three_fixed_fx_scenarios_preserve_identical_usdt_series_and_hash() {
+    use sha2::{Digest, Sha256};
+    let root = tempfile::tempdir().unwrap();
+    let journal = fixture(root.path(), 168, None);
+    let mut input = fx_input(&journal);
+    let template = input["scenarios"][0].clone();
+    input["scenarios"] = json!(["80", "100", "120"].map(|rate| {
+        let mut scenario = template.clone();
+        scenario["scenario_id"] = json!(rate);
+        scenario["buy"] = fx_quote(BASE, rate, "0", "0");
+        scenario["sell"]["quote"] = fx_quote(BASE, rate, "0", "0");
+        scenario
+    }));
+    let result = report_fx(&journal, &input);
+    assert!(result.status.success());
+    let r: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let expected_hash = hex::encode(Sha256::digest(serde_json::to_vec(&input).unwrap()));
+    assert_eq!(r["rub_scenario_sha256"], expected_hash);
+    for (i, initial) in ["8000", "10000", "12000"].iter().enumerate() {
+        let scenario = &r["rub_scenarios"][i];
+        assert_eq!(scenario["initial_outlay"]["spent_rub"], *initial);
+        assert_eq!(scenario["current"]["f1"]["rub"]["minimum"], *initial);
+        assert_eq!(scenario["initial_outlay"]["usdt"], "100");
+        assert_eq!(scenario["actual_fx_verified"], false);
+        assert_eq!(scenario["declared_registered_no_later_than_start"], false);
+    }
+    let base = report(&journal);
+    for field in ["current_usdt", "weeks", "f1", "f2", "journal"] {
+        assert_eq!(r[field], base[field], "{field}");
+    }
+    assert_eq!(result.stdout, report_fx(&journal, &input).stdout);
+}
+
+#[test]
+fn exact_boundary_fx_quotes_do_not_use_late_or_future_values() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = fixture(root.path(), 336, None);
+    let mut input = fx_input(&journal);
+    let mut late = fx_quote(BASE + WEEK, "110", "0", "0");
+    late["modeled_available_at_ms"] = json!(BASE + WEEK + 151);
+    let final_quote = fx_quote(BASE + 2 * WEEK, "120", "0", "0");
+    input["scenarios"][0]["sell"] = json!({"kind":"at_boundaries","quotes":[late,final_quote]});
+    let result = report_fx(&journal, &input);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let r: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let scenario = &r["rub_scenarios"][0];
+    assert!(scenario["weeks"][0]["closing"]["f1"]["rub"].is_null());
+    assert_eq!(
+        scenario["weeks"][0]["closing"]["f1"]["unknown"],
+        "sell_quote_missing_or_unavailable"
+    );
+    assert_eq!(
+        scenario["weeks"][0]["closing"],
+        scenario["weeks"][1]["opening"]
+    );
+    assert_eq!(scenario["current"]["f1"]["rub"]["minimum"], "12000");
+    input["scenarios"][0]["sell"]["quotes"][1]["rub_per_usdt"] = json!("80");
+    let result = report_fx(&journal, &input);
+    assert!(result.status.success());
+    let changed: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(
+        changed["rub_scenarios"][0]["weeks"][0],
+        scenario["weeks"][0]
+    );
+    assert_eq!(
+        changed["rub_scenarios"][0]["current"]["f1"]["fx_effect_rub"]["minimum"],
+        "-2000"
+    );
+    // A prior quote alone is not a quote at the next boundary.
+    input["scenarios"][0]["sell"]["quotes"] = json!([fx_quote(BASE + WEEK, "110", "0", "0")]);
+    let result = report_fx(&journal, &input);
+    assert!(result.status.success());
+    let missing: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(
+        missing["rub_scenarios"][0]["weeks"][0]["closing"]["f1"]["rub"]["minimum"],
+        "11000"
+    );
+    assert!(missing["rub_scenarios"][0]["current"]["f1"]["rub"].is_null());
+}
+
+#[test]
+fn invalid_fx_inputs_fail_without_a_partial_report() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = fixture(root.path(), 24, None);
+    let original = fx_input(&journal);
+    let mut cases = Vec::new();
+    let mut wrong_pin = original.clone();
+    wrong_pin["journal_prefix_sha256"] = json!("a".repeat(64));
+    cases.push(wrong_pin);
+    let mut future = original.clone();
+    future["scenarios"][0]["registered_at_ms"] = json!(u64::MAX);
+    cases.push(future);
+    let mut numeric = original.clone();
+    numeric["scenarios"][0]["buy"]["rub_per_usdt"] = json!(100);
+    cases.push(numeric);
+    let mut zero = original.clone();
+    zero["scenarios"][0]["sell"]["quote"]["rub_per_usdt"] = json!("0");
+    cases.push(zero);
+    let mut bad_fee = original.clone();
+    bad_fee["scenarios"][0]["sell"]["quote"]["fee_fraction"] = json!("1");
+    cases.push(bad_fee);
+    let mut late_buy = original.clone();
+    late_buy["scenarios"][0]["buy"]["modeled_available_at_ms"] = json!(BASE + 1);
+    cases.push(late_buy);
+    let mut duplicate_scenario = original.clone();
+    duplicate_scenario["scenarios"] = json!([original["scenarios"][0], original["scenarios"][0]]);
+    cases.push(duplicate_scenario);
+    let mut duplicate_quote = original.clone();
+    duplicate_quote["scenarios"][0]["sell"] = json!({"kind":"at_boundaries","quotes":[fx_quote(BASE,"100","0","0"),fx_quote(BASE,"110","0","0")]});
+    cases.push(duplicate_quote);
+    let mut unexpected = original.clone();
+    unexpected["scenarios"][0]["sell"]["quote"]["actual"] = json!(true);
+    cases.push(unexpected);
+    for (index, input) in cases.iter().enumerate() {
+        let output = report_fx(&journal, input);
+        assert!(!output.status.success(), "case {index}: {input}");
+        assert!(output.stdout.is_empty(), "case {index}");
+    }
+    let bytes = fs::read(&journal).unwrap();
+    fs::write(&journal, &bytes[..bytes.len() - 1]).unwrap();
+    let output = report_fx(&journal, &original);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn fx_cannot_invent_open_short_equity_or_hide_unaffordable_conversion() {
+    use rust_decimal::Decimal;
+    let root = tempfile::tempdir().unwrap();
+    let journal = fixture_with(root.path(), 22, None, true, BASE);
+    let mut input = fx_input(&journal);
+    input["scenarios"][0]["sell"]["quote"] = fx_quote(BASE, "80", "0.01", "5");
+    let result = report_fx(&journal, &input);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let r: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let d = |field: &Value| field.as_str().unwrap().parse::<Decimal>().unwrap();
+    let usdt = &r["current_usdt"]["f1"]["equity"];
+    let rub = &r["rub_scenarios"][0]["current"]["f1"];
+    let low = d(&usdt["minimum"]);
+    let high = d(&usdt["maximum"]);
+    let gross = low * Decimal::from(80);
+    assert_eq!(
+        d(&rub["rub"]["minimum"]),
+        gross - gross / Decimal::from(100) - Decimal::from(5)
+    );
+    assert_eq!(
+        d(&rub["fx_effect_rub"]["minimum"]),
+        high * Decimal::from(-20)
+    );
+    input["scenarios"][0]["sell"]["quote"]["fixed_fee_rub"] = json!("1000000");
+    let result = report_fx(&journal, &input);
+    assert!(result.status.success());
+    let r: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(r["rub_scenarios"][0]["current"]["f1"]["rub"].is_null());
+    assert_eq!(
+        r["rub_scenarios"][0]["current"]["f1"]["unknown"],
+        "conversion_cost_exceeds_proceeds_or_precision"
+    );
+
+    let other = tempfile::tempdir().unwrap();
+    let opening = fixture_with(other.path(), 21, None, true, BASE);
+    let result = report_fx(&opening, &fx_input(&opening));
+    assert!(result.status.success());
+    let r: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(
+        r["current_usdt"]["source"],
+        "conditional_open_awaiting_valuation"
+    );
+    assert!(r["rub_scenarios"][0]["current"]["f1"]["rub"].is_null());
+    assert_eq!(
+        r["rub_scenarios"][0]["current"]["f1"]["unknown"],
+        "usdt_equity_unknown"
+    );
+}
