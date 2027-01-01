@@ -778,6 +778,10 @@ enum MarkCase {
     F2ProfitOnly,
     ContractGap,
     HoldingBoundary,
+    Minutes,
+    MinutesSuffix,
+    MinutesExcluded,
+    MinutesConflict,
 }
 
 fn archive_mark_fixture(
@@ -815,7 +819,7 @@ fn archive_mark_fixture(
             _=>("101","99","100"),
         };
         [false,true].into_iter().filter_map(move |mark|{
-            if i==22 && (matches!(case, MarkCase::ExcludedHour) || (mark && matches!(case, MarkCase::MissingHour)) || (!mark && matches!(case, MarkCase::ContractGap))) {
+            if i==22 && (matches!(case, MarkCase::ExcludedHour | MarkCase::MinutesExcluded) || (mark && matches!(case, MarkCase::MissingHour)) || (!mark && matches!(case, MarkCase::ContractGap))) {
                 return None;
             }
             let (o,h,l,c)=if mark && !matches!(case, MarkCase::Normal) {
@@ -842,6 +846,49 @@ fn archive_mark_fixture(
             })
         })
     });
+    let minutes = (0..180).filter_map(|i| {
+        if !matches!(
+            case,
+            MarkCase::Minutes
+                | MarkCase::MinutesSuffix
+                | MarkCase::MinutesExcluded
+                | MarkCase::MinutesConflict
+        ) || i == 2
+            || (i == 65 && matches!(case, MarkCase::MinutesExcluded))
+        {
+            return None;
+        }
+        let (o, h, l, c) = match i {
+            0 => ("104", "115", "90", "104"),
+            3 => ("104", "114", "98", "104"),
+            4 => ("90", "94", "89", "90"),
+            60.. if matches!(case, MarkCase::MinutesSuffix) => ("90", "94", "89", "90"),
+            _ => ("104", "105", "103", "104"),
+        };
+        let start = ASIGNAL + i * 60_000;
+        Some(DatasetRecord {
+            source_ref: format!("minute-{i}"),
+            source_sha256: "b".repeat(64),
+            sequence: i + 1,
+            symbol: "ETHUSDT".into(),
+            kind: DatasetRecordKind::MarkCandle,
+            start_ms: start,
+            effective_at_ms: start + 60_000,
+            available_at_ms: if i == 5 { snapshot + 1 } else { snapshot },
+            payload: json!({"open":o,"high":h,"low":l,"close":c}),
+        })
+    });
+    let conflict = matches!(case, MarkCase::MinutesConflict).then(|| DatasetRecord {
+        source_ref: "conflicting-minute-3".into(),
+        source_sha256: "c".repeat(64),
+        sequence: 1,
+        symbol: "ETHUSDT".into(),
+        kind: DatasetRecordKind::MarkCandle,
+        start_ms: ASIGNAL + 180_000,
+        effective_at_ms: ASIGNAL + 240_000,
+        available_at_ms: snapshot,
+        payload: json!({"open":"104","high":"105","low":"103","close":"104"}),
+    });
     let pin = seal_dataset(
         dir.path(),
         DatasetSpec {
@@ -855,11 +902,16 @@ fn archive_mark_fixture(
                     start_ms: ASIGNAL + HOUR,
                     end_exclusive_ms: ASIGNAL + 2 * HOUR,
                 }]
+            } else if matches!(case, MarkCase::MinutesExcluded) {
+                vec![futures_lab::DatasetRange {
+                    start_ms: ASIGNAL + 65 * 60_000,
+                    end_exclusive_ms: ASIGNAL + 66 * 60_000,
+                }]
             } else {
                 vec![]
             },
         },
-        rows.map(Ok),
+        rows.chain(minutes).chain(conflict).map(Ok),
     )
     .unwrap();
     let data = read_dataset(dir.path(), &pin).unwrap();
@@ -1727,4 +1779,236 @@ fn full_hour_crossing_holding_deadline_cannot_price_a_frozen_horizon_exit() {
     assert!(p.f1.bar.is_none() && p.f2.bar.is_none());
     assert_eq!(p.unknown_bar_count, 2);
     assert!(session.open_position().is_some());
+}
+
+#[test]
+fn registered_minute_paths_preserve_hourly_candidates_and_unknown_minutes() {
+    use futures_lab::{
+        CandleInterval, ScreenArchiveMarkGapReason, ScreenArchiveMarkVariantStatus,
+        ScreenArchiveMinuteClock, create_screen_archive_minute_positions,
+    };
+    let (data, config, scenario) = archive_mark_fixture(PositionSide::Long, MarkCase::Minutes);
+    let (cost, spec, terms) = archive_position_inputs();
+    let clock = ScreenArchiveMinuteClock {
+        scenario_id: "minute-clock".into(),
+        registered_at_ms: config.run_as_of_ms,
+        mark_delay_ms: 100,
+    };
+    let mut session = create_screen_archive_minute_positions(
+        &data,
+        config,
+        scenario,
+        account("100"),
+        clock.clone(),
+    )
+    .unwrap();
+    assert_eq!(session.header().minute_clock.as_ref(), Some(&clock));
+    let entry = position_warmup(&mut session, &cost, Some(&spec), &terms);
+    assert!(entry.pending);
+    assert!(entry.minute_mark_paths.is_empty());
+    let open = session.resolve(ASIGNAL + 400).unwrap();
+    assert_eq!(open.position.unwrap().quantity, d("0.05"));
+    let first = observe_archive_mark(&mut session, ASIGNAL, &terms);
+    assert!(first.mark_path.is_none());
+    assert_eq!(first.minute_mark_paths.len(), 60);
+    let p = first.minute_mark_paths;
+    assert_eq!(p[0].interval, CandleInterval::Minute);
+    assert_eq!(
+        p[0].unknown_interval.as_ref().unwrap().reason,
+        ScreenArchiveMarkGapReason::PartialEntryMinute
+    );
+    assert!(p[0].f1.bar.is_none());
+    assert_eq!(p[1].f1.status, ScreenArchiveMarkVariantStatus::NoTrigger);
+    assert_eq!(p[1].model_as_of_ms, ASIGNAL + 120_100);
+    assert_eq!(
+        p[1].mark_source.as_ref().unwrap().record.available_at_ms,
+        SNAPSHOT
+    );
+    assert_eq!(
+        p[2].unknown_interval.as_ref().unwrap().reason,
+        ScreenArchiveMarkGapReason::MissingFromSnapshot
+    );
+    assert_eq!(
+        p[3].f1.status,
+        ScreenArchiveMarkVariantStatus::FirstConditionalTrigger
+    );
+    assert!(p[3].f2.bar.as_ref().unwrap().ambiguous);
+    assert_eq!(
+        p[4].f1.status,
+        ScreenArchiveMarkVariantStatus::AfterConditionalTrigger
+    );
+    assert_eq!(
+        p[5].unknown_interval.as_ref().unwrap().reason,
+        ScreenArchiveMarkGapReason::MissingFromSnapshot
+    );
+    assert_eq!(p[59].unknown_bar_count, 3);
+    assert_eq!(p[59].unknown_bar_ms, 180_000);
+    assert!(!p[59].confirmation_eligible);
+    let second = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms);
+    assert_eq!(
+        second.minute_mark_paths[0].expected_start_ms,
+        ASIGNAL + HOUR
+    );
+    assert!(second.position_unresolved);
+}
+
+#[test]
+fn minute_mode_registration_is_explicit_and_no_hourly_fallback() {
+    use futures_lab::{
+        ScreenArchiveMarkGapReason, ScreenArchiveMinuteClock,
+        create_screen_archive_minute_positions, create_screen_archive_positions,
+    };
+    let (data, config, scenario) = archive_mark_fixture(PositionSide::Long, MarkCase::Ambiguous);
+    let clock = ScreenArchiveMinuteClock {
+        scenario_id: "minute-tests".into(),
+        registered_at_ms: config.run_as_of_ms,
+        mark_delay_ms: config.clock.decision_delay_ms,
+    };
+    for bad in [
+        ScreenArchiveMinuteClock {
+            registered_at_ms: config.run_as_of_ms + 1,
+            ..clock.clone()
+        },
+        ScreenArchiveMinuteClock {
+            mark_delay_ms: config.clock.decision_delay_ms + 1,
+            ..clock.clone()
+        },
+        ScreenArchiveMinuteClock {
+            scenario_id: "".into(),
+            ..clock.clone()
+        },
+    ] {
+        assert!(
+            create_screen_archive_minute_positions(
+                &data,
+                config.clone(),
+                scenario.clone(),
+                account("100"),
+                bad
+            )
+            .is_err()
+        );
+    }
+    let (cost, spec, terms) = archive_position_inputs();
+    let mut hour =
+        create_screen_archive_positions(&data, config.clone(), scenario.clone(), account("100"))
+            .unwrap();
+    let mut minute =
+        create_screen_archive_minute_positions(&data, config, scenario, account("100"), clock)
+            .unwrap();
+    let h = position_warmup(&mut hour, &cost, Some(&spec), &terms);
+    let m = position_warmup(&mut minute, &cost, Some(&spec), &terms);
+    assert_eq!(h.candidate, m.candidate);
+    assert_eq!(
+        serde_json::to_value(h.sizing).unwrap(),
+        serde_json::to_value(m.sizing).unwrap()
+    );
+    assert_eq!(
+        hour.resolve(ASIGNAL + 400).unwrap().position,
+        minute.resolve(ASIGNAL + 400).unwrap().position
+    );
+    for s in [ASIGNAL, ASIGNAL + HOUR] {
+        let h = observe_archive_mark(&mut hour, s, &terms);
+        let m = observe_archive_mark(&mut minute, s, &terms);
+        assert!(h.mark_path.is_some());
+        assert!(m.mark_path.is_none());
+        assert!(
+            m.minute_mark_paths
+                .iter()
+                .all(|p| p.unknown_interval.is_some() && p.f1.bar.is_none())
+        );
+        assert_eq!(
+            m.minute_mark_paths
+                .last()
+                .unwrap()
+                .unknown_interval
+                .as_ref()
+                .unwrap()
+                .reason,
+            ScreenArchiveMarkGapReason::MissingFromSnapshot
+        );
+    }
+}
+
+#[test]
+fn minute_prefix_ignores_changed_suffix_and_exclusions_are_per_minute() {
+    use futures_lab::{
+        ScreenArchiveMarkGapReason, ScreenArchiveMinuteClock,
+        create_screen_archive_minute_positions,
+    };
+    let mut prefixes = Vec::new();
+    for case in [
+        MarkCase::Minutes,
+        MarkCase::MinutesSuffix,
+        MarkCase::MinutesExcluded,
+    ] {
+        let (data, config, scenario) = archive_mark_fixture(PositionSide::Long, case);
+        let clock = ScreenArchiveMinuteClock {
+            scenario_id: "minute-clock".into(),
+            registered_at_ms: config.run_as_of_ms,
+            mark_delay_ms: 100,
+        };
+        let (cost, spec, terms) = archive_position_inputs();
+        let mut session =
+            create_screen_archive_minute_positions(&data, config, scenario, account("100"), clock)
+                .unwrap();
+        assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+        session.resolve(ASIGNAL + 400).unwrap();
+        prefixes.push(
+            serde_json::to_vec(
+                &observe_archive_mark(&mut session, ASIGNAL, &terms).minute_mark_paths,
+            )
+            .unwrap(),
+        );
+        let next = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms);
+        if matches!(case, MarkCase::MinutesExcluded) {
+            assert!(next.candidate.mark_source.is_none());
+            assert!(next.minute_mark_paths[4].mark_source.is_some());
+            assert_eq!(
+                next.minute_mark_paths[5]
+                    .unknown_interval
+                    .as_ref()
+                    .unwrap()
+                    .reason,
+                ScreenArchiveMarkGapReason::Excluded
+            );
+            assert!(next.minute_mark_paths[6].mark_source.is_some());
+        }
+    }
+    assert_eq!(prefixes[0], prefixes[1]);
+    assert_eq!(prefixes[0], prefixes[2]);
+}
+
+#[test]
+fn conflicting_minute_receipts_latch_failure_without_closing_position() {
+    use futures_lab::{
+        ScreenArchiveMinuteClock, ScreenArchivePositionInput,
+        create_screen_archive_minute_positions,
+    };
+    let (data, config, scenario) =
+        archive_mark_fixture(PositionSide::Long, MarkCase::MinutesConflict);
+    let clock = ScreenArchiveMinuteClock {
+        scenario_id: "conflict".into(),
+        registered_at_ms: config.run_as_of_ms,
+        mark_delay_ms: 100,
+    };
+    let (cost, spec, terms) = archive_position_inputs();
+    let mut session =
+        create_screen_archive_minute_positions(&data, config, scenario, account("100"), clock)
+            .unwrap();
+    assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+    let open = session.resolve(ASIGNAL + 400).unwrap().position;
+    for start in [ASIGNAL, ASIGNAL + HOUR] {
+        assert!(
+            session
+                .observe(ScreenArchivePositionInput {
+                    expected_start_ms: start,
+                    costs: None,
+                    spec: None,
+                    terms: &terms
+                })
+                .is_err()
+        );
+        assert_eq!(session.open_position().unwrap().position, open);
+    }
 }

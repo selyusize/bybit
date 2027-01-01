@@ -32,6 +32,13 @@ pub struct ScreenArchiveClock {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ScreenArchiveMinuteClock {
+    pub scenario_id: String,
+    pub registered_at_ms: u64,
+    pub mark_delay_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ScreenArchiveRequest {
     pub symbol: String,
     pub start_ms: u64,
@@ -57,6 +64,8 @@ pub struct ScreenArchiveHeader {
     pub request: ScreenArchiveRequest,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entry_scenario: Option<ScreenEntryScenario>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minute_clock: Option<ScreenArchiveMinuteClock>,
     pub confirmation_eligible: bool,
 }
 
@@ -88,10 +97,10 @@ pub struct ScreenArchiveReport {
     pub confirmation_eligible: bool,
 }
 
-struct Projection {
-    candle: Option<Candle>,
-    source: Option<ScreenArchiveSource>,
-    unknown: Option<ScreenArchiveUnknown>,
+pub(super) struct Projection {
+    pub(super) candle: Option<Candle>,
+    pub(super) source: Option<ScreenArchiveSource>,
+    pub(super) unknown: Option<ScreenArchiveUnknown>,
 }
 
 pub(crate) struct ArchiveState<'a> {
@@ -99,6 +108,7 @@ pub(crate) struct ArchiveState<'a> {
     exclusions: &'a [DatasetRange],
     contract: BTreeMap<u64, Vec<&'a DatasetRecord>>,
     mark: BTreeMap<u64, Vec<&'a DatasetRecord>>,
+    minute_mark: BTreeMap<u64, Vec<&'a DatasetRecord>>,
     candidate: CandidateState,
     next_start_ms: u64,
 }
@@ -261,11 +271,13 @@ impl<'a> ArchiveState<'a> {
                 source_availability: DatasetAvailability::RestReceipt,
                 request,
                 entry_scenario: None,
+                minute_clock: None,
                 confirmation_eligible: false,
             },
             exclusions: &spec.exclusions,
             contract,
             mark,
+            minute_mark: BTreeMap::new(),
             candidate,
             next_start_ms,
         })
@@ -277,6 +289,73 @@ impl<'a> ArchiveState<'a> {
 
     pub(super) fn register_entry_scenario(&mut self, scenario: ScreenEntryScenario) {
         self.header.entry_scenario = Some(scenario);
+    }
+
+    pub(super) fn register_minute_clock(
+        &mut self,
+        dataset: &'a VerifiedDataset,
+        clock: ScreenArchiveMinuteClock,
+    ) -> Result<(), Error> {
+        let request = &self.header.request;
+        if !receipt(&clock.scenario_id)
+            || clock.registered_at_ms == 0
+            || clock.registered_at_ms > request.run_as_of_ms
+            || clock.mark_delay_ms > 60_000
+            || clock.mark_delay_ms > request.clock.decision_delay_ms
+        {
+            return Err(Error::InvalidScreen);
+        }
+        for r in dataset.records() {
+            if r.symbol == request.symbol
+                && r.kind == DatasetRecordKind::MarkCandle
+                && r.start_ms >= request.start_ms
+                && r.start_ms < request.end_exclusive_ms
+                && r.start_ms.checked_add(60_000) == Some(r.effective_at_ms)
+                && r.available_at_ms <= request.clock.archive_as_of_ms
+            {
+                self.minute_mark.entry(r.start_ms).or_default().push(r);
+            }
+        }
+        self.header.minute_clock = Some(clock);
+        Ok(())
+    }
+
+    pub(super) fn minute_projection(
+        &self,
+        start: u64,
+        batch_decision_at_ms: u64,
+    ) -> Result<(u64, Projection), Error> {
+        let clock = self
+            .header
+            .minute_clock
+            .as_ref()
+            .ok_or(Error::InvalidScreen)?;
+        let end = start.checked_add(60_000).ok_or(Error::Arithmetic)?;
+        let as_of_ms = end
+            .checked_add(clock.mark_delay_ms)
+            .ok_or(Error::Arithmetic)?;
+        if as_of_ms > batch_decision_at_ms
+            || !start.is_multiple_of(60_000)
+            || start < self.header.request.start_ms
+            || end > self.header.request.end_exclusive_ms
+        {
+            return Err(Error::InvalidScreen);
+        }
+        let projection = if self
+            .exclusions
+            .iter()
+            .any(|range| start < range.end_exclusive_ms && range.start_ms < end)
+        {
+            unknown(ScreenArchiveUnknown::Excluded)
+        } else {
+            project(
+                self.minute_mark.get(&start).map(Vec::as_slice),
+                CandleKind::Mark,
+                as_of_ms,
+                as_of_ms,
+            )?
+        };
+        Ok((as_of_ms, projection))
     }
 
     pub(crate) fn observe(

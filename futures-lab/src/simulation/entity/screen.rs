@@ -30,7 +30,8 @@ mod archive;
 pub(crate) use archive::{ArchiveEntryState, ArchiveState};
 pub use archive::{
     ScreenArchiveClock, ScreenArchiveEntryReport, ScreenArchiveHeader, ScreenArchiveInput,
-    ScreenArchiveReport, ScreenArchiveRequest, ScreenArchiveSource, ScreenArchiveUnknown,
+    ScreenArchiveMinuteClock, ScreenArchiveReport, ScreenArchiveRequest, ScreenArchiveSource,
+    ScreenArchiveUnknown,
 };
 
 mod size;

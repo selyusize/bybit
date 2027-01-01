@@ -1,17 +1,18 @@
 use super::{
-    ScreenArchiveEntryReport, ScreenArchiveHeader, ScreenArchiveInput, ScreenArchiveReport,
-    ScreenArchiveRequest, ScreenCosts, ScreenEntryInput, ScreenEntryOutcome, ScreenEntryPriceModel,
-    ScreenEntryScenario, ScreenOpenPosition, ScreenSizingCandidate, ScreenSizingCapital,
-    ScreenSizingDisposition, ScreenSizingReport, ScreenSizingRequest,
+    ScreenArchiveEntryReport, ScreenArchiveHeader, ScreenArchiveInput, ScreenArchiveMinuteClock,
+    ScreenArchiveReport, ScreenArchiveRequest, ScreenCosts, ScreenEntryInput, ScreenEntryOutcome,
+    ScreenEntryPriceModel, ScreenEntryScenario, ScreenOpenPosition, ScreenSizingCandidate,
+    ScreenSizingCapital, ScreenSizingDisposition, ScreenSizingReport, ScreenSizingRequest,
     archive::ArchiveState,
     entry::EntryResolution,
-    mark::{ArchiveMarkState, ScreenArchiveMarkReport},
+    mark::{ArchiveMarkState, MarkSlice, ScreenArchiveMarkReport, hourly_candle},
     screen::receipt,
     size,
 };
 use crate::{
     Error,
     simulation::entity::{
+        candle_history::CandleInterval,
         dataset::VerifiedDataset,
         decimal_grid::multiply,
         market_snapshot::InstrumentSpec,
@@ -49,6 +50,10 @@ pub struct ScreenArchivePositionObservation {
     pub candidate: ScreenArchiveReport,
     pub sizing: Option<ScreenSizingReport>,
     pub mark_path: Option<ScreenArchiveMarkReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minute_clock: Option<ScreenArchiveMinuteClock>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub minute_mark_paths: Vec<ScreenArchiveMarkReport>,
     pub pending: bool,
     pub position_unresolved: bool,
     pub confirmation_eligible: bool,
@@ -141,6 +146,7 @@ impl<'a> ArchivePositionState<'a> {
         request: ScreenArchiveRequest,
         scenario: ScreenEntryScenario,
         account: ScreenArchiveAccountScenario,
+        minute_clock: Option<ScreenArchiveMinuteClock>,
     ) -> Result<Self, Error> {
         if scenario.price_model != ScreenEntryPriceModel::ReferenceProxy
             || !receipt(&account.source_ref)
@@ -153,6 +159,9 @@ impl<'a> ArchivePositionState<'a> {
         let resolution = EntryResolution::new(scenario.clone(), request.run_as_of_ms)?;
         let mut archive = ArchiveState::new(dataset, request)?;
         archive.register_entry_scenario(scenario);
+        if let Some(clock) = minute_clock {
+            archive.register_minute_clock(dataset, clock)?;
+        }
         Ok(Self {
             archive,
             account,
@@ -215,8 +224,53 @@ impl<'a> ArchivePositionState<'a> {
         } else {
             None
         };
+        let minute_clock = self.archive.header().minute_clock.clone();
+        let mut minute_mark_paths = Vec::new();
         let mark_path = match (&self.open, &mut self.mark) {
-            (Some(open), Some(mark)) => Some(mark.observe(open, &candidate)?),
+            (Some(open), Some(mark)) if minute_clock.is_some() => {
+                for start in
+                    (candidate.row.expected_start_ms..candidate.row.expected_end_ms).step_by(60_000)
+                {
+                    let (as_of_ms, p) = self
+                        .archive
+                        .minute_projection(start, candidate.row.decision_at_ms)?;
+                    minute_mark_paths.push(mark.observe(
+                        open,
+                        &MarkSlice {
+                            symbol: &candidate.row.symbol,
+                            interval: CandleInterval::Minute,
+                            start,
+                            end: start.checked_add(60_000).ok_or(Error::Arithmetic)?,
+                            as_of_ms,
+                            source: p.source.as_ref(),
+                            unknown: p.unknown,
+                            candle: p.candle.as_ref(),
+                        },
+                    )?);
+                }
+                None
+            }
+            (Some(open), Some(mark)) => {
+                let candle = candidate
+                    .row
+                    .mark
+                    .as_ref()
+                    .map(|_| hourly_candle(&candidate))
+                    .transpose()?;
+                Some(mark.observe(
+                    open,
+                    &MarkSlice {
+                        symbol: &candidate.row.symbol,
+                        interval: CandleInterval::Hour,
+                        start: candidate.row.expected_start_ms,
+                        end: candidate.row.expected_end_ms,
+                        as_of_ms: candidate.row.decision_at_ms,
+                        source: candidate.mark_source.as_ref(),
+                        unknown: candidate.mark_unknown,
+                        candle: candle.as_ref(),
+                    },
+                )?)
+            }
             (None, None) => None,
             _ => return Err(Error::InvalidScreen),
         };
@@ -227,6 +281,8 @@ impl<'a> ArchivePositionState<'a> {
             candidate,
             sizing,
             mark_path,
+            minute_clock,
+            minute_mark_paths,
             pending: self.pending.is_some(),
             position_unresolved: self.open.is_some(),
             confirmation_eligible: false,
@@ -273,7 +329,14 @@ impl<'a> ArchivePositionState<'a> {
             self.pending = None;
         }
         if let Some(position) = &report.position {
-            self.mark = Some(ArchiveMarkState::new(position));
+            self.mark = Some(ArchiveMarkState::new(
+                position,
+                if self.archive.header().minute_clock.is_some() {
+                    CandleInterval::Minute
+                } else {
+                    CandleInterval::Hour
+                },
+            ));
             self.open = Some(report.clone());
         }
         Ok(report)

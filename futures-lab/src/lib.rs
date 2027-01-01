@@ -126,7 +126,11 @@ pub use simulation::entity::screen::{
     ScreenTermProof,
 };
 
-pub use bootstrap::{ScreenArchivePositionSession, create_screen_archive_positions};
+pub use bootstrap::{
+    ScreenArchivePositionSession, create_screen_archive_minute_positions,
+    create_screen_archive_positions,
+};
+pub use simulation::entity::screen::ScreenArchiveMinuteClock;
 pub use simulation::entity::screen::{
     ScreenArchiveAccountScenario, ScreenArchivePositionInput, ScreenArchivePositionObservation,
     ScreenArchivePositionResolution,

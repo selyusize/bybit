@@ -19,6 +19,7 @@ use serde::Serialize;
 #[serde(rename_all = "snake_case")]
 pub enum ScreenArchiveMarkGapReason {
     PartialEntryHour,
+    PartialEntryMinute,
     HoldingBoundaryUnmodeled,
     MissingFromSnapshot,
     ModeledUnavailable,
@@ -53,6 +54,7 @@ pub struct ScreenArchiveMarkVariant {
 pub struct ScreenArchiveMarkReport {
     pub model_version: &'static str,
     pub signal_effective_ms: u64,
+    pub interval: CandleInterval,
     pub expected_start_ms: u64,
     pub expected_end_ms: u64,
     pub model_as_of_ms: u64,
@@ -73,31 +75,42 @@ pub struct ScreenArchiveMarkReport {
 
 pub(super) struct ArchiveMarkState {
     next_start_ms: u64,
+    interval: CandleInterval,
     unknown_bar_count: u64,
     unknown_bar_ms: u64,
     f1_trigger_start_ms: Option<u64>,
     f2_trigger_start_ms: Option<u64>,
 }
 
+pub(super) struct MarkSlice<'a> {
+    pub(super) symbol: &'a str,
+    pub(super) interval: CandleInterval,
+    pub(super) start: u64,
+    pub(super) end: u64,
+    pub(super) as_of_ms: u64,
+    pub(super) source: Option<&'a ScreenArchiveSource>,
+    pub(super) unknown: Option<ScreenArchiveUnknown>,
+    pub(super) candle: Option<&'a Candle>,
+}
+
 fn gap_reason(
     position: &ScreenOpenPosition,
-    row: &ScreenArchiveReport,
+    row: &MarkSlice<'_>,
 ) -> Result<Option<ScreenArchiveMarkGapReason>, Error> {
-    if position.first_fill_available_ms > row.row.expected_start_ms {
-        return Ok(Some(ScreenArchiveMarkGapReason::PartialEntryHour));
+    if position.first_fill_available_ms > row.start {
+        return Ok(Some(match row.interval {
+            CandleInterval::Hour => ScreenArchiveMarkGapReason::PartialEntryHour,
+            CandleInterval::Minute => ScreenArchiveMarkGapReason::PartialEntryMinute,
+        }));
     }
     let holding_deadline = position
         .first_fill_effective_ms
         .checked_add(HOLD_MS)
         .ok_or(Error::Arithmetic)?;
-    if row.row.expected_end_ms > holding_deadline {
+    if row.end > holding_deadline {
         return Ok(Some(ScreenArchiveMarkGapReason::HoldingBoundaryUnmodeled));
     }
-    match (
-        row.mark_source.as_ref(),
-        row.row.mark.as_ref(),
-        row.mark_unknown,
-    ) {
+    match (row.source, row.candle, row.unknown) {
         (Some(_), Some(_), None) => Ok(None),
         (None, None, Some(reason)) => Ok(Some(match reason {
             ScreenArchiveUnknown::MissingFromSnapshot => {
@@ -112,7 +125,7 @@ fn gap_reason(
     }
 }
 
-fn candle(row: &ScreenArchiveReport) -> Result<Candle, Error> {
+pub(super) fn hourly_candle(row: &ScreenArchiveReport) -> Result<Candle, Error> {
     let b = row.row.mark.as_ref().ok_or(Error::InvalidScreen)?;
     let source = row.mark_source.as_ref().ok_or(Error::InvalidScreen)?;
     if b.start_ms != source.record.start_ms
@@ -140,7 +153,7 @@ fn candle(row: &ScreenArchiveReport) -> Result<Candle, Error> {
 
 fn variant(
     open: &ScreenArchivePositionResolution,
-    row: &ScreenArchiveReport,
+    row: &MarkSlice<'_>,
     position: &ScreenOpenPosition,
     bar: Option<&Candle>,
     first_trigger: &mut Option<u64>,
@@ -168,12 +181,12 @@ fn variant(
         .ok_or(Error::InvalidScreen)?;
     let lot = open.sizing.selected.as_ref().ok_or(Error::InvalidScreen)?;
     let mut report = screen::evaluate(ScreenBarRequest {
-        symbol: &row.row.symbol,
+        symbol: row.symbol,
         availability: DatasetAvailability::RestReceipt,
         kind: CandleKind::Mark,
-        interval: CandleInterval::Hour,
-        expected_start_ms: row.row.expected_start_ms,
-        as_of_ms: row.row.decision_at_ms,
+        interval: row.interval,
+        expected_start_ms: row.start,
+        as_of_ms: row.as_of_ms,
         bar: Some(bar),
         position,
         costs: Some(costs),
@@ -186,7 +199,10 @@ fn variant(
     {
         return Err(Error::InvalidScreen);
     }
-    report.model_version = "F1-screen-archive-hour-path-assumed-v1";
+    report.model_version = match row.interval {
+        CandleInterval::Hour => "F1-screen-archive-hour-path-assumed-v1",
+        CandleInterval::Minute => "F1-screen-archive-minute-path-assumed-v1",
+    };
     report.liquidation_assumption = "unknown_dynamic_boundary_not_sizing_proxy";
     for path in &mut report.paths {
         if let Some(cash) = &mut path.cash {
@@ -204,7 +220,7 @@ fn variant(
         0 => result.status = ScreenArchiveMarkVariantStatus::NoTrigger,
         2 => {
             result.status = ScreenArchiveMarkVariantStatus::FirstConditionalTrigger;
-            *first_trigger = Some(row.row.expected_start_ms);
+            *first_trigger = Some(row.start);
             result.first_conditional_trigger_start_ms = *first_trigger;
         }
         _ => return Err(Error::InvalidScreen),
@@ -214,9 +230,10 @@ fn variant(
 }
 
 impl ArchiveMarkState {
-    pub(super) fn new(position: &ScreenOpenPosition) -> Self {
+    pub(super) fn new(position: &ScreenOpenPosition, interval: CandleInterval) -> Self {
         Self {
             next_start_ms: position.signal_effective_ms,
+            interval,
             unknown_bar_count: 0,
             unknown_bar_ms: 0,
             f1_trigger_start_ms: None,
@@ -227,15 +244,16 @@ impl ArchiveMarkState {
     pub(super) fn observe(
         &mut self,
         open: &ScreenArchivePositionResolution,
-        row: &ScreenArchiveReport,
+        row: &MarkSlice<'_>,
     ) -> Result<ScreenArchiveMarkReport, Error> {
         let position = open.position.as_ref().ok_or(Error::InvalidScreen)?;
-        let start = row.row.expected_start_ms;
-        let end = row.row.expected_end_ms;
+        let start = row.start;
+        let end = row.end;
         if start != self.next_start_ms
-            || end.checked_sub(start) != Some(3_600_000)
-            || row.row.decision_at_ms < end
-            || row.row.symbol != open.sizing.candidate.symbol
+            || row.interval != self.interval
+            || end.checked_sub(start) != Some(self.interval.milliseconds())
+            || row.as_of_ms < end
+            || row.symbol != open.sizing.candidate.symbol
         {
             return Err(Error::InvalidScreen);
         }
@@ -245,7 +263,18 @@ impl ArchiveMarkState {
             reason,
         });
         let bar = if gap.is_none() {
-            Some(candle(row)?)
+            let b = row.candle.ok_or(Error::InvalidScreen)?;
+            let source = row.source.ok_or(Error::InvalidScreen)?;
+            if b.start_ms != start
+                || b.effective_at_ms != end
+                || source.record.start_ms != start
+                || source.record.effective_at_ms != end
+                || b.available_at_ms != source.modeled_available_at_ms
+                || b.available_at_ms > row.as_of_ms
+            {
+                return Err(Error::InvalidScreen);
+            }
+            Some(b)
         } else {
             None
         };
@@ -259,7 +288,7 @@ impl ArchiveMarkState {
             .ok_or(Error::Arithmetic)?;
         let mut f1_start = self.f1_trigger_start_ms;
         let mut f2_start = self.f2_trigger_start_ms;
-        let f1 = variant(open, row, position, bar.as_ref(), &mut f1_start, true)?;
+        let f1 = variant(open, row, position, bar, &mut f1_start, true)?;
         let mut f2_position = position.clone();
         f2_position.profit = open
             .entry
@@ -272,7 +301,7 @@ impl ArchiveMarkState {
             open,
             row,
             &f2_position,
-            bar.as_ref(),
+            bar,
             &mut f2_start,
             f2_position.profit.is_some(),
         )?;
@@ -282,13 +311,17 @@ impl ArchiveMarkState {
         self.f1_trigger_start_ms = f1_start;
         self.f2_trigger_start_ms = f2_start;
         Ok(ScreenArchiveMarkReport {
-            model_version: "F1-F2-screen-archive-hour-position-path-assumed-v1",
+            model_version: match self.interval {
+                CandleInterval::Hour => "F1-F2-screen-archive-hour-position-path-assumed-v1",
+                CandleInterval::Minute => "F1-F2-screen-archive-minute-position-path-assumed-v1",
+            },
+            interval: self.interval,
             signal_effective_ms: position.signal_effective_ms,
             expected_start_ms: start,
             expected_end_ms: end,
-            model_as_of_ms: row.row.decision_at_ms,
-            mark_source: row.mark_source.clone(),
-            mark_source_unknown: row.mark_unknown,
+            model_as_of_ms: row.as_of_ms,
+            mark_source: row.source.cloned(),
+            mark_source_unknown: row.unknown,
             unknown_interval: gap,
             unknown_bar_count,
             unknown_bar_ms,
