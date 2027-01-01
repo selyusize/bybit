@@ -28,13 +28,14 @@ use crate::{
     },
 };
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const DAY_MS: u64 = 86_400_000;
 const CAPITAL_ASSUMPTION: &str =
     "registered_usdt_scenario_flat_before_start_no_cash_flows_until_first_conditional_open";
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScreenArchiveAccountScenario {
     pub source_ref: String,
     pub registered_at_ms: u64,

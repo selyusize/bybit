@@ -166,3 +166,5 @@ pub use simulation::entity::screen::{
 pub use simulation::entity::screen::{
     ScreenArchiveOutcomeLane, ScreenArchiveOutcomePath, ScreenArchiveOutcomeReport,
 };
+
+pub use simulation::entity::screen_run::{ScreenJournalSeal, ScreenRunSummary, ScreenSealKind};

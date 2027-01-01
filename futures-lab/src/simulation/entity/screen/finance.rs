@@ -16,20 +16,22 @@ use crate::{
     },
 };
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const DAY: u64 = 86_400_000;
 const WEEK: u64 = 7 * DAY;
 const FUZZ_MS: u64 = 5_000;
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScreenArchiveFinancialScenario {
     pub source_ref: String,
     pub registered_at_ms: u64,
     pub week_anchor_ms: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScreenArchiveFinancialMode {
     pub minute_clock: Option<ScreenArchiveMinuteClock>,
     pub funding_clock: ScreenArchiveFundingClock,

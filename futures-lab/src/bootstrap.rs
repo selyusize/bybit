@@ -40,23 +40,46 @@ pub async fn read_market(
 pub enum CliReport {
     Goal(Report),
     Sizing(crate::SizingReport),
+    Screen(crate::ScreenJournalSeal),
 }
 
 pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> Result<CliReport, Error> {
     use crate::{
         cli::action::sizing,
-        infrastructure::sizing_scenario_file,
-        simulation::{command::calculate_sizing, query::read_sizing_scenario},
+        infrastructure::{screen_journal, screen_scenario_file, sizing_scenario_file},
+        simulation::{
+            command::{calculate_sizing, run_screen},
+            query::{read_screen_scenario, read_sizing_scenario},
+        },
     };
-    let mut args = args.into_iter();
-    match (args.next(), args.next(), args.next()) {
-        (Some(mode), Some(path), None) if mode == "goal" => run([mode, path]).map(CliReport::Goal),
-        (Some(mode), Some(path), None) if mode == "sizing" => {
+    let args: Vec<_> = args.into_iter().collect();
+    match args.as_slice() {
+        [mode, path] if mode == "goal" => run([mode.clone(), path.clone()]).map(CliReport::Goal),
+        [mode, path] if mode == "sizing" => {
             let action = sizing::Action::new(
                 read_sizing_scenario::Fetcher::new(Box::new(sizing_scenario_file::FileSource)),
                 calculate_sizing::Handler,
             );
             action.handle(PathBuf::from(path)).map(CliReport::Sizing)
+        }
+        [mode, root, path, output] if mode == "screen" => {
+            let scenario =
+                read_screen_scenario::Fetcher::new(Box::new(screen_scenario_file::FileSource))
+                    .fetch(read_screen_scenario::Query {
+                        path: PathBuf::from(path),
+                    })?;
+            let dataset = read_dataset(std::path::Path::new(root), &scenario.dataset)?;
+            let journal = screen_journal::LocalJournal::new(std::path::Path::new(output))?;
+            run_screen::Handler
+                .handle(run_screen::Command {
+                    dataset: &dataset,
+                    scenario: &scenario,
+                    journal,
+                })
+                .map(CliReport::Screen)
+        }
+        [mode, path] if mode == "verify-screen" => {
+            screen_journal::verify(std::path::Path::new(path)).map(CliReport::Screen)
         }
         _ => Err(Error::Usage),
     }

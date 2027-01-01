@@ -1,0 +1,139 @@
+{
+  "dataset": {
+    "partition": "preparation",
+    "manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "request": {
+    "symbol": "ETHUSDT",
+    "start_ms": 1760400000000,
+    "end_exclusive_ms": 1760493600000,
+    "latency": "ms250",
+    "clock": {
+      "scenario_id": "assumed",
+      "registered_at_ms": 1760508000001,
+      "archive_as_of_ms": 1760508000000,
+      "contract_delay_ms": 100,
+      "mark_delay_ms": 150,
+      "decision_delay_ms": 150
+    },
+    "run_as_of_ms": 1760508000002
+  },
+  "entry_scenario": {
+    "source_ref": "reference-proxy",
+    "registered_at_ms": 1760508000001,
+    "price_model": "reference_proxy"
+  },
+  "account": {
+    "source_ref": "virtual",
+    "registered_at_ms": 1760508000001,
+    "initial_balance": "100"
+  },
+  "mode": {
+    "minute_clock": null,
+    "funding_clock": {
+      "scenario_id": "settled",
+      "registered_at_ms": 1760508000001,
+      "rate_delay_ms": 100
+    },
+    "exit_scenario": {
+      "source_ref": "reference",
+      "registered_at_ms": 1760508000001,
+      "price_model": "contract_close_reference_proxy"
+    },
+    "financial_scenario": {
+      "source_ref": "limits",
+      "registered_at_ms": 1760508000001,
+      "week_anchor_ms": 1760400000000
+    }
+  },
+  "costs": {
+    "source_ref": "registered-costs",
+    "available_at_ms": 1760399999999,
+    "tick_size": "0.01",
+    "adverse_fraction": "0.0005",
+    "open_fee_rate": "0.00055",
+    "close_fee_rate": "0.00055"
+  },
+  "spec": {
+    "revision": 1,
+    "effective_from_ms": 1760399999999,
+    "effective_until_ms": 1762992000000,
+    "available_at_ms": 1760399999999,
+    "source_ref": "synthetic-registered-term",
+    "evidence": "scenario",
+    "value": {
+      "symbol": "ETHUSDT",
+      "contract_type": "LinearPerpetual",
+      "status": "Trading",
+      "quote_coin": "USDT",
+      "settle_coin": "USDT",
+      "launch_time_ms": 1760399999000,
+      "delivery_time_ms": 0,
+      "min_price": "0.01",
+      "max_price": "100000",
+      "tick_size": "0.01",
+      "min_qty": "0.01",
+      "qty_step": "0.01",
+      "min_notional": "1",
+      "max_market_qty": "100",
+      "min_leverage": "1",
+      "max_leverage": "50",
+      "leverage_step": "0.1",
+      "funding_interval_minutes": 480,
+      "upper_funding_rate": "0.0001",
+      "lower_funding_rate": "-0.0001"
+    }
+  },
+  "fees": [
+    {
+      "revision": 1,
+      "effective_from_ms": 1760399999999,
+      "effective_until_ms": 1762992000000,
+      "available_at_ms": 1760399999999,
+      "source_ref": "synthetic-registered-term",
+      "evidence": "scenario",
+      "value": {
+        "maker_rate": "0",
+        "taker_rate": "0.00055"
+      }
+    }
+  ],
+  "tiers": [
+    {
+      "revision": 1,
+      "effective_from_ms": 1760399999999,
+      "effective_until_ms": 1762992000000,
+      "available_at_ms": 1760399999999,
+      "source_ref": "synthetic-registered-term",
+      "evidence": "scenario",
+      "value": {
+        "tiers": [
+          {
+            "id": 1,
+            "symbol": "ETHUSDT",
+            "limit_notional": "1000000",
+            "maintenance_margin_percent": "0.5",
+            "initial_margin_percent": "2",
+            "lowest": true,
+            "max_leverage": "50",
+            "maintenance_margin_deduction": "0"
+          }
+        ]
+      }
+    }
+  ],
+  "intervals": [
+    {
+      "revision": 1,
+      "effective_from_ms": 1760399999999,
+      "effective_until_ms": 1762992000000,
+      "available_at_ms": 1760399999999,
+      "source_ref": "synthetic-registered-term",
+      "evidence": "scenario",
+      "value": {
+        "minutes": 480,
+        "anchor_ms": 1760400000000
+      }
+    }
+  ]
+}

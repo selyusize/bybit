@@ -1,11 +1,11 @@
 use crate::{Error, simulation::entity::market_snapshot::RiskTier};
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 const MAX_VERSIONS: usize = 1024;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceKind {
     Historical,
@@ -13,7 +13,8 @@ pub enum EvidenceKind {
     Scenario,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TermVersion<T> {
     pub revision: u64,
     pub effective_from_ms: u64,
@@ -24,13 +25,15 @@ pub struct TermVersion<T> {
     pub value: T,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FeeRates {
     pub maker_rate: Decimal,
     pub taker_rate: Decimal,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FundingInterval {
     pub minutes: u16,
     pub anchor_ms: u64,
@@ -48,7 +51,8 @@ impl FundingInterval {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RiskSchedule {
     pub tiers: Vec<RiskTier>,
 }

@@ -9,7 +9,7 @@ use crate::{
     },
 };
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ScreenOpenPosition {
@@ -25,7 +25,8 @@ pub struct ScreenOpenPosition {
     pub profit: Option<Decimal>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScreenCosts {
     pub source_ref: String,
     pub available_at_ms: u64,

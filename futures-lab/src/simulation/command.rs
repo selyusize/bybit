@@ -46,3 +46,5 @@ pub(crate) mod assess_screen_size;
 pub(crate) mod observe_screen_archive_position;
 
 pub(crate) mod resolve_screen_archive_position;
+
+pub(crate) mod run_screen;

@@ -1,5 +1,5 @@
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize)]
 pub struct Stamp {
@@ -16,7 +16,8 @@ pub(crate) struct Observed<T> {
     pub value: T,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InstrumentSpec {
     pub symbol: String,
     pub contract_type: String,
@@ -54,7 +55,8 @@ pub struct Ticker {
     pub next_funding_time_ms: u64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RiskTier {
     pub id: u64,
     pub symbol: String,
