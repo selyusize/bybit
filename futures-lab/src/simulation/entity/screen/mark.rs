@@ -241,6 +241,10 @@ impl ArchiveMarkState {
         }
     }
 
+    pub(super) fn trigger_windows(&self) -> (Option<u64>, Option<u64>) {
+        (self.f1_trigger_start_ms, self.f2_trigger_start_ms)
+    }
+
     pub(super) fn observe(
         &mut self,
         open: &ScreenArchivePositionResolution,

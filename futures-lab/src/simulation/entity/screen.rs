@@ -29,9 +29,9 @@ mod archive;
 
 pub(crate) use archive::{ArchiveEntryState, ArchiveState};
 pub use archive::{
-    ScreenArchiveClock, ScreenArchiveEntryReport, ScreenArchiveHeader, ScreenArchiveInput,
-    ScreenArchiveMinuteClock, ScreenArchiveReport, ScreenArchiveRequest, ScreenArchiveSource,
-    ScreenArchiveUnknown,
+    ScreenArchiveClock, ScreenArchiveEntryReport, ScreenArchiveFundingClock, ScreenArchiveHeader,
+    ScreenArchiveInput, ScreenArchiveMinuteClock, ScreenArchiveReport, ScreenArchiveRequest,
+    ScreenArchiveSource, ScreenArchiveUnknown,
 };
 
 mod size;
@@ -57,4 +57,11 @@ mod mark;
 pub use mark::{
     ScreenArchiveMarkGap, ScreenArchiveMarkGapReason, ScreenArchiveMarkReport,
     ScreenArchiveMarkVariant, ScreenArchiveMarkVariantStatus,
+};
+
+mod funding;
+
+pub use funding::{
+    ScreenArchiveFundingCashRange, ScreenArchiveFundingExposure, ScreenArchiveFundingMarkBar,
+    ScreenArchiveFundingReport, ScreenArchiveFundingVariant, ScreenArchiveUnexpectedFunding,
 };

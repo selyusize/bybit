@@ -6,7 +6,7 @@ use super::{
 use crate::{
     Error,
     simulation::entity::{
-        candle_history::{Candle, CandleKind, CandleValues},
+        candle_history::{Candle, CandleInterval, CandleKind, CandleValues},
         dataset::{
             DatasetAvailability, DatasetClass, DatasetPartition, DatasetRange, DatasetRecord,
             DatasetRecordKind, DatasetRef, VerifiedDataset,
@@ -39,6 +39,13 @@ pub struct ScreenArchiveMinuteClock {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ScreenArchiveFundingClock {
+    pub scenario_id: String,
+    pub registered_at_ms: u64,
+    pub rate_delay_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ScreenArchiveRequest {
     pub symbol: String,
     pub start_ms: u64,
@@ -66,6 +73,8 @@ pub struct ScreenArchiveHeader {
     pub entry_scenario: Option<ScreenEntryScenario>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minute_clock: Option<ScreenArchiveMinuteClock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub funding_clock: Option<ScreenArchiveFundingClock>,
     pub confirmation_eligible: bool,
 }
 
@@ -103,12 +112,19 @@ pub(super) struct Projection {
     pub(super) unknown: Option<ScreenArchiveUnknown>,
 }
 
+pub(super) struct RateProjection {
+    pub(super) rate: Option<Decimal>,
+    pub(super) source: Option<ScreenArchiveSource>,
+    pub(super) unknown: Option<ScreenArchiveUnknown>,
+}
+
 pub(crate) struct ArchiveState<'a> {
     header: ScreenArchiveHeader,
     exclusions: &'a [DatasetRange],
     contract: BTreeMap<u64, Vec<&'a DatasetRecord>>,
     mark: BTreeMap<u64, Vec<&'a DatasetRecord>>,
     minute_mark: BTreeMap<u64, Vec<&'a DatasetRecord>>,
+    settled: BTreeMap<u64, Vec<&'a DatasetRecord>>,
     candidate: CandidateState,
     next_start_ms: u64,
 }
@@ -272,12 +288,14 @@ impl<'a> ArchiveState<'a> {
                 request,
                 entry_scenario: None,
                 minute_clock: None,
+                funding_clock: None,
                 confirmation_eligible: false,
             },
             exclusions: &spec.exclusions,
             contract,
             mark,
             minute_mark: BTreeMap::new(),
+            settled: BTreeMap::new(),
             candidate,
             next_start_ms,
         })
@@ -318,6 +336,140 @@ impl<'a> ArchiveState<'a> {
         }
         self.header.minute_clock = Some(clock);
         Ok(())
+    }
+
+    pub(super) fn register_funding_clock(
+        &mut self,
+        dataset: &'a VerifiedDataset,
+        clock: ScreenArchiveFundingClock,
+    ) -> Result<(), Error> {
+        let request = &self.header.request;
+        if !receipt(&clock.scenario_id)
+            || clock.registered_at_ms == 0
+            || clock.registered_at_ms > request.run_as_of_ms
+            || clock.rate_delay_ms > HOUR_MS
+        {
+            return Err(Error::InvalidScreen);
+        }
+        for r in dataset.records() {
+            if r.symbol == request.symbol
+                && r.kind == DatasetRecordKind::SettledFunding
+                && r.start_ms >= request.start_ms
+                && r.start_ms < request.end_exclusive_ms
+                && r.available_at_ms <= request.clock.archive_as_of_ms
+            {
+                self.settled.entry(r.start_ms).or_default().push(r);
+            }
+        }
+        self.header.funding_clock = Some(clock);
+        Ok(())
+    }
+
+    pub(super) fn settled_times(&self, from: u64, until_exclusive: u64) -> Vec<u64> {
+        self.settled
+            .range(from..until_exclusive)
+            .map(|(&at, _)| at)
+            .collect()
+    }
+
+    pub(super) fn funding_rate(
+        &self,
+        settlement_ms: u64,
+        as_of_ms: u64,
+    ) -> Result<RateProjection, Error> {
+        let clock = self
+            .header
+            .funding_clock
+            .as_ref()
+            .ok_or(Error::InvalidScreen)?;
+        let modeled = settlement_ms
+            .checked_add(clock.rate_delay_ms)
+            .ok_or(Error::Arithmetic)?;
+        let missing = if modeled > as_of_ms {
+            Some(ScreenArchiveUnknown::ModeledUnavailable)
+        } else if self
+            .exclusions
+            .iter()
+            .any(|r| r.start_ms <= settlement_ms && settlement_ms < r.end_exclusive_ms)
+        {
+            Some(ScreenArchiveUnknown::Excluded)
+        } else if !self.settled.contains_key(&settlement_ms) {
+            Some(ScreenArchiveUnknown::MissingFromSnapshot)
+        } else {
+            None
+        };
+        if let Some(reason) = missing {
+            return Ok(RateProjection {
+                rate: None,
+                source: None,
+                unknown: Some(reason),
+            });
+        }
+        let records = self
+            .settled
+            .get(&settlement_ms)
+            .ok_or(Error::InvalidScreen)?;
+        let selected = records
+            .iter()
+            .copied()
+            .min_by(|a, b| key(a).cmp(&key(b)))
+            .ok_or(Error::InvalidScreen)?;
+        let rate = decimal(&selected.payload, "settled_rate")?;
+        if rate <= -Decimal::ONE || rate >= Decimal::ONE {
+            return Err(Error::InvalidScreen);
+        }
+        for record in records {
+            if decimal(&record.payload, "settled_rate")? != rate {
+                return Err(Error::InvalidScreen);
+            }
+        }
+        Ok(RateProjection {
+            rate: Some(rate),
+            source: Some(ScreenArchiveSource {
+                record: selected.clone(),
+                modeled_available_at_ms: modeled,
+                equivalent_records: records.len(),
+            }),
+            unknown: None,
+        })
+    }
+
+    pub(super) fn funding_mark_projection(
+        &self,
+        start: u64,
+        interval: CandleInterval,
+        decision: u64,
+    ) -> Result<Projection, Error> {
+        let end = start
+            .checked_add(interval.milliseconds())
+            .ok_or(Error::Arithmetic)?;
+        if start < self.header.request.start_ms || end > self.header.request.end_exclusive_ms {
+            return Ok(unknown(ScreenArchiveUnknown::MissingFromSnapshot));
+        }
+        let (index, delay) = match interval {
+            CandleInterval::Hour => (&self.mark, self.header.request.clock.mark_delay_ms),
+            CandleInterval::Minute => (
+                &self.minute_mark,
+                self.header
+                    .minute_clock
+                    .as_ref()
+                    .ok_or(Error::InvalidScreen)?
+                    .mark_delay_ms,
+            ),
+        };
+        if self
+            .exclusions
+            .iter()
+            .any(|r| start < r.end_exclusive_ms && r.start_ms < end)
+        {
+            return Ok(unknown(ScreenArchiveUnknown::Excluded));
+        }
+        project(
+            index.get(&start).map(Vec::as_slice),
+            CandleKind::Mark,
+            end.checked_add(delay).ok_or(Error::Arithmetic)?,
+            decision,
+        )
     }
 
     pub(super) fn minute_projection(

@@ -1,10 +1,13 @@
 use super::{
-    ScreenArchiveEntryReport, ScreenArchiveHeader, ScreenArchiveInput, ScreenArchiveMinuteClock,
-    ScreenArchiveReport, ScreenArchiveRequest, ScreenCosts, ScreenEntryInput, ScreenEntryOutcome,
-    ScreenEntryPriceModel, ScreenEntryScenario, ScreenOpenPosition, ScreenSizingCandidate,
-    ScreenSizingCapital, ScreenSizingDisposition, ScreenSizingReport, ScreenSizingRequest,
+    ScreenArchiveEntryReport, ScreenArchiveFundingClock, ScreenArchiveFundingReport,
+    ScreenArchiveHeader, ScreenArchiveInput, ScreenArchiveMinuteClock, ScreenArchiveReport,
+    ScreenArchiveRequest, ScreenArchiveUnexpectedFunding, ScreenCosts, ScreenEntryInput,
+    ScreenEntryOutcome, ScreenEntryPriceModel, ScreenEntryScenario, ScreenOpenPosition,
+    ScreenSizingCandidate, ScreenSizingCapital, ScreenSizingDisposition, ScreenSizingReport,
+    ScreenSizingRequest,
     archive::ArchiveState,
     entry::EntryResolution,
+    funding::ArchiveFundingState,
     mark::{ArchiveMarkState, MarkSlice, ScreenArchiveMarkReport, hourly_candle},
     screen::receipt,
     size,
@@ -54,6 +57,13 @@ pub struct ScreenArchivePositionObservation {
     pub minute_clock: Option<ScreenArchiveMinuteClock>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub minute_mark_paths: Vec<ScreenArchiveMarkReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub funding_clock: Option<ScreenArchiveFundingClock>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub funding: Vec<ScreenArchiveFundingReport>,
+    pub next_funding_settlement_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unexpected_funding: Vec<ScreenArchiveUnexpectedFunding>,
     pub pending: bool,
     pub position_unresolved: bool,
     pub confirmation_eligible: bool,
@@ -77,6 +87,7 @@ pub(crate) struct ArchivePositionState<'a> {
     pending: Option<ScreenSizingReport>,
     open: Option<ScreenArchivePositionResolution>,
     mark: Option<ArchiveMarkState>,
+    funding: Option<ArchiveFundingState>,
 }
 
 fn flat_capital(account: &ScreenArchiveAccountScenario, decision: u64) -> ScreenSizingCapital {
@@ -147,6 +158,7 @@ impl<'a> ArchivePositionState<'a> {
         scenario: ScreenEntryScenario,
         account: ScreenArchiveAccountScenario,
         minute_clock: Option<ScreenArchiveMinuteClock>,
+        funding_clock: Option<ScreenArchiveFundingClock>,
     ) -> Result<Self, Error> {
         if scenario.price_model != ScreenEntryPriceModel::ReferenceProxy
             || !receipt(&account.source_ref)
@@ -162,6 +174,9 @@ impl<'a> ArchivePositionState<'a> {
         if let Some(clock) = minute_clock {
             archive.register_minute_clock(dataset, clock)?;
         }
+        if let Some(clock) = funding_clock {
+            archive.register_funding_clock(dataset, clock)?;
+        }
         Ok(Self {
             archive,
             account,
@@ -169,6 +184,7 @@ impl<'a> ArchivePositionState<'a> {
             pending: None,
             open: None,
             mark: None,
+            funding: None,
         })
     }
 
@@ -274,6 +290,28 @@ impl<'a> ArchivePositionState<'a> {
             (None, None) => None,
             _ => return Err(Error::InvalidScreen),
         };
+        let funding_clock = self.archive.header().funding_clock.clone();
+        let (funding, next_funding_settlement_ms, unexpected_funding) =
+            match (&self.open, &self.mark, &mut self.funding) {
+                (Some(open), Some(mark), Some(funding)) => {
+                    let reports = funding.observe(
+                        &self.archive,
+                        open,
+                        mark,
+                        candidate.row.expected_end_ms,
+                        candidate.row.decision_at_ms,
+                    )?;
+                    let unexpected = funding.unexpected(
+                        &self.archive,
+                        open,
+                        candidate.row.expected_end_ms,
+                        candidate.row.decision_at_ms,
+                    )?;
+                    (reports, funding.next_settlement(open), unexpected)
+                }
+                (_, _, None) => (Vec::new(), None, Vec::new()),
+                _ => return Err(Error::InvalidScreen),
+            };
         Ok(ScreenArchivePositionObservation {
             account: self.account.clone(),
             capital_assumption: CAPITAL_ASSUMPTION,
@@ -283,6 +321,10 @@ impl<'a> ArchivePositionState<'a> {
             mark_path,
             minute_clock,
             minute_mark_paths,
+            funding_clock,
+            funding,
+            next_funding_settlement_ms,
+            unexpected_funding,
             pending: self.pending.is_some(),
             position_unresolved: self.open.is_some(),
             confirmation_eligible: false,
@@ -337,6 +379,9 @@ impl<'a> ArchivePositionState<'a> {
                     CandleInterval::Hour
                 },
             ));
+            if self.archive.header().funding_clock.is_some() {
+                self.funding = Some(ArchiveFundingState::new());
+            }
             self.open = Some(report.clone());
         }
         Ok(report)

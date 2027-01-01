@@ -145,6 +145,7 @@ pub struct ScreenSizingPrices {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ScreenSizingFunding {
     pub settlement_count: usize,
+    pub settlement_times_ms: Vec<u64>,
     pub interval_terms: Vec<ScreenTermProof>,
     pub from_ms: u64,
     pub until_exclusive_ms: u64,
@@ -398,6 +399,7 @@ fn schedule(
         tier: proof(tier),
         funding: ScreenSizingFunding {
             settlement_count: times.len(),
+            settlement_times_ms: times.into_iter().collect(),
             interval_terms: interval_proofs.into_values().collect(),
             from_ms: from,
             until_exclusive_ms: end,

@@ -140,3 +140,10 @@ pub use simulation::entity::screen::{
     ScreenArchiveMarkGap, ScreenArchiveMarkGapReason, ScreenArchiveMarkReport,
     ScreenArchiveMarkVariant, ScreenArchiveMarkVariantStatus,
 };
+
+pub use bootstrap::create_screen_archive_funding_positions;
+pub use simulation::entity::screen::{
+    ScreenArchiveFundingCashRange, ScreenArchiveFundingClock, ScreenArchiveFundingExposure,
+    ScreenArchiveFundingMarkBar, ScreenArchiveFundingReport, ScreenArchiveFundingVariant,
+    ScreenArchiveUnexpectedFunding,
+};

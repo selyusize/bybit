@@ -782,6 +782,14 @@ enum MarkCase {
     MinutesSuffix,
     MinutesExcluded,
     MinutesConflict,
+    Funding,
+    FundingLate,
+    FundingMissingMark,
+    FundingNegative,
+    FundingConflict,
+    FundingFutureRate,
+    FundingDelayed,
+    FundingMinute,
 }
 
 fn archive_mark_fixture(
@@ -819,7 +827,7 @@ fn archive_mark_fixture(
             _=>("101","99","100"),
         };
         [false,true].into_iter().filter_map(move |mark|{
-            if i==22 && (matches!(case, MarkCase::ExcludedHour | MarkCase::MinutesExcluded) || (mark && matches!(case, MarkCase::MissingHour)) || (!mark && matches!(case, MarkCase::ContractGap))) {
+            if i==22 && (matches!(case, MarkCase::ExcludedHour | MarkCase::MinutesExcluded) || (mark && matches!(case, MarkCase::MissingHour | MarkCase::FundingMissingMark)) || (!mark && matches!(case, MarkCase::ContractGap))) {
                 return None;
             }
             let (o,h,l,c)=if mark && !matches!(case, MarkCase::Normal) {
@@ -828,10 +836,12 @@ fn archive_mark_fixture(
                     21 => ("106","115","90","106"),
                     189.. if matches!(case, MarkCase::HoldingBoundary) => ("104","114","90","104"),
                     22.. if matches!(case, MarkCase::HoldingBoundary) => ("104","105","103","104"),
+                    22 if matches!(case, MarkCase::Funding | MarkCase::FundingLate | MarkCase::FundingMissingMark | MarkCase::FundingNegative | MarkCase::FundingConflict | MarkCase::FundingFutureRate | MarkCase::FundingDelayed | MarkCase::FundingMinute) => if side == PositionSide::Long { ("104","108","102","105") } else { ("94","95","92","94") },
                     22 if side == PositionSide::Short => ("94","103","73","94"),
                     22 if matches!(case, MarkCase::QuietThenGap) => ("104","108","102","105"),
                     22 if matches!(case, MarkCase::F2ProfitOnly) => ("104","114","102","110"),
                     22 => ("104","114","98","104"),
+                    23 if matches!(case, MarkCase::FundingNegative) => if side == PositionSide::Long { ("104","108","102","105") } else { ("94","95","92","94") },
                     23 if matches!(case, MarkCase::ChangedSuffix) => ("105","108","102","105"),
                     23 => ("90","94","89","92"),
                     _ => (c,h,l,c),
@@ -853,6 +863,7 @@ fn archive_mark_fixture(
                 | MarkCase::MinutesSuffix
                 | MarkCase::MinutesExcluded
                 | MarkCase::MinutesConflict
+                | MarkCase::FundingMinute
         ) || i == 2
             || (i == 65 && matches!(case, MarkCase::MinutesExcluded))
         {
@@ -878,6 +889,17 @@ fn archive_mark_fixture(
             payload: json!({"open":o,"high":h,"low":l,"close":c}),
         })
     });
+    let previous_minute = matches!(case, MarkCase::FundingMinute).then(|| DatasetRecord {
+        source_ref: "pre-signal-minute".into(),
+        source_sha256: "b".repeat(64),
+        sequence: 1,
+        symbol: "ETHUSDT".into(),
+        kind: DatasetRecordKind::MarkCandle,
+        start_ms: ASIGNAL - 60_000,
+        effective_at_ms: ASIGNAL,
+        available_at_ms: snapshot,
+        payload: json!({"open":"104","high":"106","low":"102","close":"104"}),
+    });
     let conflict = matches!(case, MarkCase::MinutesConflict).then(|| DatasetRecord {
         source_ref: "conflicting-minute-3".into(),
         source_sha256: "c".repeat(64),
@@ -888,6 +910,65 @@ fn archive_mark_fixture(
         effective_at_ms: ASIGNAL + 240_000,
         available_at_ms: snapshot,
         payload: json!({"open":"104","high":"105","low":"103","close":"104"}),
+    });
+    let funding_records = (0..3).flat_map(|i| {
+        let enabled = matches!(
+            case,
+            MarkCase::Funding
+                | MarkCase::FundingLate
+                | MarkCase::FundingMissingMark
+                | MarkCase::FundingNegative
+                | MarkCase::FundingConflict
+                | MarkCase::FundingFutureRate
+                | MarkCase::FundingDelayed
+                | MarkCase::FundingMinute
+        );
+        let at = ASIGNAL
+            + i * if matches!(case, MarkCase::FundingDelayed) {
+                HOUR / 2
+            } else {
+                HOUR
+            };
+        let rate = if matches!(case, MarkCase::FundingNegative) {
+            "-0.001"
+        } else if matches!(case, MarkCase::FundingFutureRate) && i == 2 {
+            "0.002"
+        } else {
+            "0.001"
+        };
+        let row = DatasetRecord {
+            source_ref: format!("settled-{i}"),
+            source_sha256: "d".repeat(64),
+            sequence: i + 1,
+            symbol: "ETHUSDT".into(),
+            kind: DatasetRecordKind::SettledFunding,
+            start_ms: at,
+            effective_at_ms: at,
+            available_at_ms: if matches!(case, MarkCase::FundingLate) && i == 1 {
+                snapshot + 1
+            } else {
+                snapshot
+            },
+            payload: json!({"settled_rate":rate}),
+        };
+        let estimate = DatasetRecord {
+            source_ref: format!("estimate-{i}"),
+            kind: DatasetRecordKind::FundingEstimate,
+            payload: json!({"settled_rate":"0.9"}),
+            ..row.clone()
+        };
+        let conflicting = DatasetRecord {
+            source_ref: "conflicting-rate".into(),
+            payload: json!({"settled_rate":"0.002"}),
+            ..row.clone()
+        };
+        [
+            enabled.then_some(row),
+            enabled.then_some(estimate),
+            (matches!(case, MarkCase::FundingConflict) && i == 1).then_some(conflicting),
+        ]
+        .into_iter()
+        .flatten()
     });
     let pin = seal_dataset(
         dir.path(),
@@ -911,7 +992,11 @@ fn archive_mark_fixture(
                 vec![]
             },
         },
-        rows.chain(minutes).chain(conflict).map(Ok),
+        rows.chain(minutes)
+            .chain(previous_minute)
+            .chain(conflict)
+            .chain(funding_records)
+            .map(Ok),
     )
     .unwrap();
     let data = read_dataset(dir.path(), &pin).unwrap();
@@ -1069,6 +1154,12 @@ fn stale_capital_and_unavailable_daily_baseline_never_authorize_size() {
 }
 
 fn archive_position_inputs() -> (ScreenCosts, TermVersion<InstrumentSpec>, TradingTerms) {
+    archive_position_inputs_with_interval(480)
+}
+
+fn archive_position_inputs_with_interval(
+    minutes: u16,
+) -> (ScreenCosts, TermVersion<InstrumentSpec>, TradingTerms) {
     let mut cost = costs();
     cost.available_at_ms = ABASE - 1;
     let mut spec = spec();
@@ -1076,6 +1167,7 @@ fn archive_position_inputs() -> (ScreenCosts, TermVersion<InstrumentSpec>, Tradi
     spec.available_at_ms = ABASE - 1;
     spec.effective_until_ms = ABASE + 30 * 24 * HOUR;
     spec.value.launch_time_ms = ABASE - 1000;
+    spec.value.funding_interval_minutes = u32::from(minutes);
     let mut terms = TradingTerms::new("ETHUSDT").unwrap();
     let mut fee = version(FeeRates {
         maker_rate: d("0"),
@@ -1093,7 +1185,7 @@ fn archive_position_inputs() -> (ScreenCosts, TermVersion<InstrumentSpec>, Tradi
     risk.effective_until_ms = spec.effective_until_ms;
     terms.append_tier(risk).unwrap();
     let mut funding = version(FundingInterval {
-        minutes: 480,
+        minutes,
         anchor_ms: ABASE,
     });
     funding.effective_from_ms = ABASE - 1;
@@ -2011,4 +2103,355 @@ fn conflicting_minute_receipts_latch_failure_without_closing_position() {
         );
         assert_eq!(session.open_position().unwrap().position, open);
     }
+}
+
+#[test]
+fn archive_funding_uses_settled_rate_and_two_mark_windows_without_double_debit() {
+    use futures_lab::{
+        ScreenArchiveFundingClock, ScreenArchiveFundingExposure,
+        create_screen_archive_funding_positions,
+    };
+    let (data, config, scenario) = archive_mark_fixture(PositionSide::Long, MarkCase::Funding);
+    let clock = ScreenArchiveFundingClock {
+        scenario_id: "historical-settlement".into(),
+        registered_at_ms: config.run_as_of_ms,
+        rate_delay_ms: 100,
+    };
+    let (cost, spec, terms) = archive_position_inputs_with_interval(60);
+    let mut session = create_screen_archive_funding_positions(
+        &data,
+        config,
+        scenario,
+        account("100"),
+        None,
+        clock.clone(),
+    )
+    .unwrap();
+    assert_eq!(session.header().funding_clock.as_ref(), Some(&clock));
+    let candidate = position_warmup(&mut session, &cost, Some(&spec), &terms);
+    assert!(candidate.funding.is_empty());
+    let saved = candidate.sizing.unwrap().funding.unwrap();
+    assert_eq!(saved.settlement_times_ms[0], ASIGNAL);
+    assert_eq!(saved.settlement_times_ms.len(), saved.settlement_count);
+    let open = session.resolve(ASIGNAL + 400).unwrap();
+    let q = open.position.as_ref().unwrap().quantity;
+    let first = observe_archive_mark(&mut session, ASIGNAL, &terms);
+    assert_eq!(first.funding.len(), 1);
+    let f = &first.funding[0];
+    assert_eq!(f.settlement_ms, ASIGNAL);
+    assert_eq!(f.settled_rate, Some(d("0.001")));
+    assert_eq!(
+        f.rate_source.as_ref().unwrap().record.available_at_ms,
+        SNAPSHOT
+    );
+    assert_eq!(
+        f.rate_source.as_ref().unwrap().modeled_available_at_ms,
+        ASIGNAL + 100
+    );
+    assert_eq!(
+        f.f1.exposure,
+        ScreenArchiveFundingExposure::BoundaryInclusionUnknown
+    );
+    let range = f.f1.conditional_cash_range.as_ref().unwrap();
+    assert_eq!(range.minimum, -q * d("115") * d("0.001"));
+    assert_eq!(range.maximum, d("0"));
+    assert_eq!(f.mark_bars.len(), 2);
+    assert!(!f.money_applied);
+    assert!(!f.confirmation_eligible);
+    let next = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms);
+    assert_eq!(next.funding.len(), 1);
+    assert_eq!(next.funding[0].settlement_ms, ASIGNAL + HOUR);
+    assert_eq!(
+        next.funding[0].f1.exposure,
+        ScreenArchiveFundingExposure::ConditionalFull
+    );
+    assert!(
+        next.funding[0]
+            .f1
+            .conditional_cash_range
+            .as_ref()
+            .unwrap()
+            .maximum
+            < d("0")
+    );
+    assert!(next.position_unresolved);
+    assert_eq!(session.open_position().unwrap().position, open.position);
+}
+
+#[test]
+fn funding_late_rate_or_missing_mark_never_becomes_zero_or_uses_forecast() {
+    use futures_lab::{
+        ScreenArchiveFundingClock, ScreenArchiveUnknown, create_screen_archive_funding_positions,
+    };
+    for case in [MarkCase::FundingLate, MarkCase::FundingMissingMark] {
+        let (data, config, scenario) = archive_mark_fixture(PositionSide::Long, case);
+        let clock = ScreenArchiveFundingClock {
+            scenario_id: "unknown".into(),
+            registered_at_ms: config.run_as_of_ms,
+            rate_delay_ms: 100,
+        };
+        let (cost, spec, terms) = archive_position_inputs_with_interval(60);
+        let mut session = create_screen_archive_funding_positions(
+            &data,
+            config,
+            scenario,
+            account("100"),
+            None,
+            clock,
+        )
+        .unwrap();
+        assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+        session.resolve(ASIGNAL + 400).unwrap();
+        observe_archive_mark(&mut session, ASIGNAL, &terms);
+        let row = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms);
+        let funding = &row.funding[0];
+        if matches!(case, MarkCase::FundingLate) {
+            assert_eq!(
+                funding.rate_unknown,
+                Some(ScreenArchiveUnknown::MissingFromSnapshot)
+            );
+            assert!(funding.settled_rate.is_none());
+            assert!(funding.mark_minimum.is_some());
+        } else {
+            assert_eq!(funding.settled_rate, Some(d("0.001")));
+            assert!(funding.mark_minimum.is_none());
+            assert!(funding.mark_maximum.is_none());
+            assert!(funding.mark_bars[1].source.is_none());
+        }
+        assert!(funding.f1.conditional_cash_range.is_none());
+        assert!(funding.f2.conditional_cash_range.is_none());
+    }
+}
+
+#[test]
+fn funding_negative_rate_reverses_long_and_short_cash_ranges() {
+    use futures_lab::{ScreenArchiveFundingClock, create_screen_archive_funding_positions};
+    for side in [PositionSide::Long, PositionSide::Short] {
+        let (data, config, scenario) = archive_mark_fixture(side, MarkCase::FundingNegative);
+        let clock = ScreenArchiveFundingClock {
+            scenario_id: "negative".into(),
+            registered_at_ms: config.run_as_of_ms,
+            rate_delay_ms: 100,
+        };
+        let (cost, spec, terms) = archive_position_inputs_with_interval(60);
+        let mut session = create_screen_archive_funding_positions(
+            &data,
+            config,
+            scenario,
+            account("100"),
+            None,
+            clock,
+        )
+        .unwrap();
+        assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+        session.resolve(ASIGNAL + 400).unwrap();
+        let row = observe_archive_mark(&mut session, ASIGNAL, &terms);
+        let r = row.funding[0].f1.conditional_cash_range.as_ref().unwrap();
+        if side == PositionSide::Long {
+            assert_eq!(r.minimum, d("0"));
+            assert!(r.maximum > d("0"));
+        } else {
+            assert!(r.minimum < d("0"));
+            assert_eq!(r.maximum, d("0"));
+        }
+    }
+}
+
+#[test]
+fn funding_clock_delays_rows_and_future_rate_does_not_change_prefix() {
+    use futures_lab::{ScreenArchiveFundingClock, create_screen_archive_funding_positions};
+    let (data, config, scenario) =
+        archive_mark_fixture(PositionSide::Long, MarkCase::FundingDelayed);
+    let clock = ScreenArchiveFundingClock {
+        scenario_id: "delay".into(),
+        registered_at_ms: config.run_as_of_ms,
+        rate_delay_ms: HOUR,
+    };
+    assert!(
+        create_screen_archive_funding_positions(
+            &data,
+            config.clone(),
+            scenario.clone(),
+            account("100"),
+            None,
+            ScreenArchiveFundingClock {
+                rate_delay_ms: HOUR + 1,
+                ..clock.clone()
+            }
+        )
+        .is_err()
+    );
+    let (cost, spec, terms) = archive_position_inputs_with_interval(30);
+    let mut session = create_screen_archive_funding_positions(
+        &data,
+        config,
+        scenario,
+        account("100"),
+        None,
+        clock,
+    )
+    .unwrap();
+    assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+    session.resolve(ASIGNAL + 400).unwrap();
+    let first = observe_archive_mark(&mut session, ASIGNAL, &terms);
+    assert_eq!(first.funding.len(), 1);
+    assert_eq!(first.next_funding_settlement_ms, Some(ASIGNAL + HOUR / 2));
+    let second = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms);
+    assert_eq!(
+        second
+            .funding
+            .iter()
+            .map(|r| r.settlement_ms)
+            .collect::<Vec<_>>(),
+        vec![ASIGNAL + HOUR / 2, ASIGNAL + HOUR]
+    );
+    let mut prefixes = Vec::new();
+    for case in [MarkCase::Funding, MarkCase::FundingFutureRate] {
+        let (data, config, scenario) = archive_mark_fixture(PositionSide::Long, case);
+        let clock = ScreenArchiveFundingClock {
+            scenario_id: "prefix".into(),
+            registered_at_ms: config.run_as_of_ms,
+            rate_delay_ms: 100,
+        };
+        let (cost, spec, terms) = archive_position_inputs_with_interval(60);
+        let mut session = create_screen_archive_funding_positions(
+            &data,
+            config,
+            scenario,
+            account("100"),
+            None,
+            clock,
+        )
+        .unwrap();
+        assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+        session.resolve(ASIGNAL + 400).unwrap();
+        let first = observe_archive_mark(&mut session, ASIGNAL, &terms);
+        let second = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms);
+        prefixes.push(serde_json::to_vec(&(first.funding, second.funding)).unwrap());
+    }
+    assert_eq!(prefixes[0], prefixes[1]);
+}
+
+#[test]
+fn funding_conflicting_settled_receipts_fail_closed_and_preserve_open() {
+    use futures_lab::{
+        ScreenArchiveFundingClock, ScreenArchivePositionInput,
+        create_screen_archive_funding_positions,
+    };
+    let (data, config, scenario) =
+        archive_mark_fixture(PositionSide::Long, MarkCase::FundingConflict);
+    let clock = ScreenArchiveFundingClock {
+        scenario_id: "conflict".into(),
+        registered_at_ms: config.run_as_of_ms,
+        rate_delay_ms: 100,
+    };
+    let (cost, spec, terms) = archive_position_inputs_with_interval(60);
+    let mut session = create_screen_archive_funding_positions(
+        &data,
+        config,
+        scenario,
+        account("100"),
+        None,
+        clock,
+    )
+    .unwrap();
+    assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+    let open = session.resolve(ASIGNAL + 400).unwrap().position;
+    observe_archive_mark(&mut session, ASIGNAL, &terms);
+    for start in [ASIGNAL + HOUR, ASIGNAL + 2 * HOUR] {
+        assert!(
+            session
+                .observe(ScreenArchivePositionInput {
+                    expected_start_ms: start,
+                    costs: None,
+                    spec: None,
+                    terms: &terms
+                })
+                .is_err()
+        );
+        assert_eq!(session.open_position().unwrap().position, open);
+    }
+}
+
+#[test]
+fn funding_minute_uses_minute_bounds_and_never_resurrects_prior_trigger() {
+    use futures_lab::{
+        CandleInterval, ScreenArchiveFundingClock, ScreenArchiveFundingExposure,
+        ScreenArchiveMinuteClock, create_screen_archive_funding_positions,
+    };
+    let (data, config, scenario) =
+        archive_mark_fixture(PositionSide::Long, MarkCase::FundingMinute);
+    let clock = ScreenArchiveFundingClock {
+        scenario_id: "minute-funding".into(),
+        registered_at_ms: config.run_as_of_ms,
+        rate_delay_ms: 100,
+    };
+    let minute = ScreenArchiveMinuteClock {
+        scenario_id: "minute-mark".into(),
+        registered_at_ms: config.run_as_of_ms,
+        mark_delay_ms: 100,
+    };
+    let (cost, spec, terms) = archive_position_inputs_with_interval(60);
+    let mut session = create_screen_archive_funding_positions(
+        &data,
+        config,
+        scenario,
+        account("100"),
+        Some(minute),
+        clock,
+    )
+    .unwrap();
+    assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+    session.resolve(ASIGNAL + 400).unwrap();
+    let first = observe_archive_mark(&mut session, ASIGNAL, &terms);
+    assert_eq!(first.funding[0].interval, CandleInterval::Minute);
+    assert_eq!(first.funding[0].mark_bars[0].start_ms, ASIGNAL - 60_000);
+    assert_eq!(first.funding[0].mark_bars[1].start_ms, ASIGNAL);
+    assert!(first.funding[0].f1.conditional_cash_range.is_some());
+    let next = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms);
+    assert_eq!(
+        next.funding[0].f1.exposure,
+        ScreenArchiveFundingExposure::EarlierConditionalTriggerUnresolved
+    );
+    assert!(next.funding[0].f1.conditional_cash_range.is_none());
+    assert!(next.position_unresolved);
+}
+
+#[test]
+fn actual_unscheduled_settlement_is_flagged_once_not_silently_added_to_expected_cash() {
+    use futures_lab::{ScreenArchiveFundingClock, create_screen_archive_funding_positions};
+    let (data, config, scenario) =
+        archive_mark_fixture(PositionSide::Long, MarkCase::FundingDelayed);
+    let clock = ScreenArchiveFundingClock {
+        scenario_id: "unexpected".into(),
+        registered_at_ms: config.run_as_of_ms,
+        rate_delay_ms: 100,
+    };
+    let (cost, spec, terms) = archive_position_inputs_with_interval(60);
+    let mut session = create_screen_archive_funding_positions(
+        &data,
+        config,
+        scenario,
+        account("100"),
+        None,
+        clock,
+    )
+    .unwrap();
+    assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+    session.resolve(ASIGNAL + 400).unwrap();
+    let first = observe_archive_mark(&mut session, ASIGNAL, &terms);
+    assert_eq!(first.funding.len(), 1);
+    assert_eq!(first.unexpected_funding.len(), 1);
+    assert_eq!(
+        first.unexpected_funding[0].settlement_ms,
+        ASIGNAL + HOUR / 2
+    );
+    assert_eq!(first.unexpected_funding[0].settled_rate, d("0.001"));
+    assert!(!first.unexpected_funding[0].confirmation_eligible);
+    assert!(!first.funding[0].schedule_verified);
+    assert!(
+        observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms)
+            .unexpected_funding
+            .is_empty()
+    );
 }
