@@ -30,7 +30,7 @@ pub struct ScreenArchiveExitScenario {
     pub price_model: ScreenArchiveExitPriceModel,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScreenArchiveExitReason {
     MarkPath,
@@ -39,7 +39,8 @@ pub enum ScreenArchiveExitReason {
     Financial,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScreenArchiveTriggerWindow {
     pub start_ms: u64,
     pub end_exclusive_ms: u64,

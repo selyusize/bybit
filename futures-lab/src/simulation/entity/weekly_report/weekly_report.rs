@@ -1,8 +1,9 @@
+use super::financial::{DrawdownState, EquityComponents, SampledDrawdown};
 use crate::{
     Error,
     simulation::entity::{
         dataset::DatasetRef,
-        screen::ScreenArchiveAccountScenario,
+        screen::{ScreenArchiveAccountScenario, ScreenArchiveOutcomeLane},
         screen_run::{HOUR_MS, Scenario, ScreenJournalSeal},
     },
 };
@@ -32,6 +33,8 @@ impl EquityRange {
 pub struct LaneEquity {
     pub equity: Option<EquityRange>,
     pub unknown: Option<String>,
+    pub components: Option<EquityComponents>,
+    pub conditional_outcome: Option<ScreenArchiveOutcomeLane>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -62,6 +65,8 @@ impl EquityPoint {
         let lane = LaneEquity {
             equity: Some(EquityRange::point(balance)),
             unknown: None,
+            components: Some(EquityComponents::flat()),
+            conditional_outcome: None,
         };
         Self {
             effective_at_ms,
@@ -131,6 +136,7 @@ pub struct WeeklySummary {
     pub partial: u64,
     pub before_start_full_weeks: u64,
     pub target_status: TargetStatus,
+    pub drawdown: SampledDrawdown,
 }
 
 #[derive(Debug, Serialize)]
@@ -180,6 +186,8 @@ pub(crate) struct ReportState {
     f1_unknown: u64,
     f2_unknown: u64,
     reasons: BTreeMap<String, u64>,
+    f1_drawdown: DrawdownState,
+    f2_drawdown: DrawdownState,
 }
 
 fn evaluate(
@@ -225,7 +233,11 @@ fn evaluate(
     })
 }
 
-fn summarize<'a>(weeks: impl Iterator<Item = &'a WeekLane>, before: u64) -> WeeklySummary {
+fn summarize<'a>(
+    weeks: impl Iterator<Item = &'a WeekLane>,
+    before: u64,
+    drawdown: SampledDrawdown,
+) -> WeeklySummary {
     let mut result = WeeklySummary {
         full_weeks: 0,
         at_or_above_target: 0,
@@ -235,6 +247,7 @@ fn summarize<'a>(weeks: impl Iterator<Item = &'a WeekLane>, before: u64) -> Week
         partial: 0,
         before_start_full_weeks: before,
         target_status: TargetStatus::Unknown,
+        drawdown,
     };
     let mut failed = false;
     for week in weeks {
@@ -302,6 +315,8 @@ impl ReportState {
             f1_unknown: 0,
             f2_unknown: 0,
             reasons: BTreeMap::new(),
+            f1_drawdown: DrawdownState::new(initial),
+            f2_drawdown: DrawdownState::new(initial),
         })
     }
 
@@ -328,6 +343,9 @@ impl ReportState {
         for reason in observation.reasons {
             *self.reasons.entry(reason).or_default() += 1;
         }
+        let uncertain = observation.missing_market || observation.uncertain_decision;
+        self.f1_drawdown.observe(at, &point.f1, uncertain)?;
+        self.f2_drawdown.observe(at, &point.f2, uncertain)?;
         self.current = point;
         if (at - self.anchor).is_multiple_of(WEEK_MS) || at == self.end {
             let start_ms = self.opening.effective_at_ms;
@@ -342,13 +360,13 @@ impl ReportState {
                 &self.opening.f1,
                 &self.current.f1,
                 period,
-                missing || self.f1_unknown > 0,
+                missing || self.f1_unknown > 0 || self.f1_drawdown.possibly_exhausted(),
             )?;
             let f2 = evaluate(
                 &self.opening.f2,
                 &self.current.f2,
                 period,
-                missing || self.f2_unknown > 0,
+                missing || self.f2_unknown > 0 || self.f2_drawdown.possibly_exhausted(),
             )?;
             self.weeks.push(WeeklyRow {
                 start_ms,
@@ -382,6 +400,8 @@ impl ReportState {
             let lane = LaneEquity {
                 equity: None,
                 unknown: Some("awaiting_first_recorded_valuation".into()),
+                components: None,
+                conditional_outcome: None,
             };
             self.current = EquityPoint {
                 effective_at_ms: at,
@@ -392,6 +412,8 @@ impl ReportState {
             };
         }
         if unknown {
+            self.f1_drawdown.uncertain_resolution();
+            self.f2_drawdown.uncertain_resolution();
             self.uncertain_decisions += 1;
             *self.reasons.entry("resolution_unknown".into()).or_default() += 1;
         }
@@ -403,8 +425,16 @@ impl ReportState {
             return Err(Error::ScreenJournalIntegrity);
         }
         let before = (self.start - self.anchor) / WEEK_MS;
-        let f1 = summarize(self.weeks.iter().map(|w| &w.f1), before);
-        let f2 = summarize(self.weeks.iter().map(|w| &w.f2), before);
+        let f1 = summarize(
+            self.weeks.iter().map(|w| &w.f1),
+            before,
+            self.f1_drawdown.finish(self.current.f1.equity.is_none()),
+        );
+        let f2 = summarize(
+            self.weeks.iter().map(|w| &w.f2),
+            before,
+            self.f2_drawdown.finish(self.current.f2.equity.is_none()),
+        );
         Ok(ScreenWeeklyReport {
             model_version: "screen-weekly-report-v1",
             dataset: self.dataset,

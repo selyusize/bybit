@@ -39,7 +39,8 @@ pub struct ScreenArchiveFinancialMode {
     pub financial_scenario: ScreenArchiveFinancialScenario,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScreenArchiveMoneyRange {
     pub minimum: Decimal,
     pub maximum: Decimal,

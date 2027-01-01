@@ -2,9 +2,10 @@ use super::reader::{Record, verify_with};
 use crate::{
     Error,
     simulation::{
+        entity::screen::ScreenArchiveOutcomeLane,
         entity::weekly_report::{
-            EquityPoint, EquityRange, EquitySource, LaneEquity, Observation, ReportState,
-            ScreenWeeklyReport,
+            EquityComponents, EquityPoint, EquityRange, EquitySource, LaneEquity, Observation,
+            ReportState, ScreenWeeklyReport, verify_outcome,
         },
         port::screen_run::ReportSource,
     },
@@ -35,7 +36,19 @@ fn choice<'a>(value: &'a Value, choices: &[&str]) -> Result<&'a str, Error> {
         .ok_or(Error::ScreenJournalIntegrity)
 }
 
-fn lane(value: &Value) -> Result<LaneEquity, Error> {
+fn range(value: &Value) -> Result<EquityRange, Error> {
+    let minimum = decimal(required(value, "minimum")?)?;
+    let maximum = decimal(required(value, "maximum")?)?;
+    if minimum > maximum {
+        return Err(Error::ScreenJournalIntegrity);
+    }
+    Ok(EquityRange { minimum, maximum })
+}
+
+fn lane(value: &Value, outcome: &Value, as_of: u64, balance: Decimal) -> Result<LaneEquity, Error> {
+    let outcome: ScreenArchiveOutcomeLane =
+        serde_json::from_value(outcome.clone()).map_err(|_| Error::ScreenJournalIntegrity)?;
+    verify_outcome(&outcome, as_of)?;
     let valuation = required(value, "valuation")?;
     let unknown = required(value, "unknown")?;
     if valuation.is_null() {
@@ -53,17 +66,25 @@ fn lane(value: &Value) -> Result<LaneEquity, Error> {
         return Ok(LaneEquity {
             equity: None,
             unknown: Some(reason.into()),
+            components: None,
+            conditional_outcome: Some(outcome),
         });
     }
-    let equity = required(valuation, "equity")?;
-    let minimum = decimal(required(equity, "minimum")?)?;
-    let maximum = decimal(required(equity, "maximum")?)?;
-    if minimum > maximum || !unknown.is_null() {
+    let equity = range(required(valuation, "equity")?)?;
+    let components = EquityComponents {
+        gross_pnl: decimal(required(valuation, "gross_pnl")?)?,
+        opening_fee: decimal(required(valuation, "opening_fee")?)?,
+        closing_fee: decimal(required(valuation, "closing_fee")?)?,
+        funding: range(required(valuation, "funding")?)?,
+    };
+    if !unknown.is_null() || !components.matches_equity(balance, equity)? {
         return Err(Error::ScreenJournalIntegrity);
     }
     Ok(LaneEquity {
-        equity: Some(EquityRange { minimum, maximum }),
+        equity: Some(equity),
         unknown: None,
+        components: Some(components),
+        conditional_outcome: Some(outcome),
     })
 }
 
@@ -180,8 +201,9 @@ fn projection(
         }
     }
     let financial = &report["financial"];
+    let outcome = &report["outcome"];
     let point = if !opened {
-        if !financial.is_null() {
+        if !financial.is_null() || !outcome.is_null() {
             return Err(Error::ScreenJournalIntegrity);
         }
         EquityPoint::flat(at, as_of, balance, EquitySource::AssumedFlat)
@@ -195,6 +217,15 @@ fn projection(
             || financial["money_applied"] != false
             || financial["risk_path_verified"] != false
             || financial["confirmation_eligible"] != false
+            || outcome["model_version"] != "F1-screen-first-conditional-outcome-v1"
+            || number(required(outcome, "model_as_of_ms")?)? != as_of
+            || outcome["conditional_on_survival"] != true
+            || outcome["position_unresolved"] != true
+            || outcome["money_applied"] != false
+            || outcome["execution_verified"] != false
+            || outcome["risk_path_verified"] != false
+            || outcome["schedule_verified"] != false
+            || outcome["confirmation_eligible"] != false
         {
             return Err(Error::ScreenJournalIntegrity);
         }
@@ -202,8 +233,18 @@ fn projection(
             effective_at_ms: at,
             model_as_of_ms: as_of,
             source: EquitySource::ConditionalMarkValuation,
-            f1: lane(required(financial, "f1")?)?,
-            f2: lane(required(financial, "f2")?)?,
+            f1: lane(
+                required(financial, "f1")?,
+                required(outcome, "f1")?,
+                as_of,
+                balance,
+            )?,
+            f2: lane(
+                required(financial, "f2")?,
+                required(outcome, "f2")?,
+                as_of,
+                balance,
+            )?,
         }
     };
     Ok(Observation {

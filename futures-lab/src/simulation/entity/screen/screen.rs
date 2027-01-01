@@ -82,7 +82,7 @@ pub enum ScreenUnknown {
     PositionNotKnownAtOpen,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScreenTriggerReason {
     Liquidation,
@@ -90,7 +90,7 @@ pub enum ScreenTriggerReason {
     Profit,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScreenPathOrder {
     HighThenLow,
@@ -127,7 +127,8 @@ pub enum ScreenUnpriced {
     ProxyPriceInvalid,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScreenCash {
     pub proxy_exit_price: Decimal,
     pub gross_pnl: Decimal,

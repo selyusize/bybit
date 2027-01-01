@@ -7,12 +7,13 @@ use super::{
 };
 use crate::{Error, simulation::entity::lot_cost::add};
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const FUZZ_MS: u64 = 5_000;
 const ASSUMPTION: &str = "conditional_successful_first_proxy_exit_no_earlier_liquidation_or_other_exit_expected_schedule_only";
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScreenArchiveOutcomePath {
     pub path_order: Option<ScreenPathOrder>,
     pub mark_reason: Option<ScreenTriggerReason>,
@@ -20,7 +21,8 @@ pub struct ScreenArchiveOutcomePath {
     pub conditional_pnl: Option<ScreenArchiveMoneyRange>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScreenArchiveOutcomeLane {
     pub first_trigger: Option<ScreenArchiveTriggerWindow>,
     pub paths: Vec<ScreenArchiveOutcomePath>,

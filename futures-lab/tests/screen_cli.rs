@@ -364,3 +364,50 @@ fn verifier_rejects_reordered_rows_even_with_a_recomputed_digest() {
     fs::write(&bad, rewritten).unwrap();
     assert!(!verify(&bad).status.success());
 }
+
+#[test]
+fn report_keeps_first_conditional_outcome_paths_separate_from_equity() {
+    let temp = tempfile::tempdir().unwrap();
+    let scenario = fixture(temp.path());
+    let path = temp.path().join("journal.ndjson");
+    assert!(
+        save_and_screen(temp.path(), &scenario, &path)
+            .status
+            .success()
+    );
+    let rows: Vec<Value> = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let outcome = &rows[rows.len() - 2]["report"]["outcome"];
+    let output = Command::new(env!("CARGO_BIN_EXE_futures-lab"))
+        .env_clear()
+        .arg("report")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let r: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        r["current_usdt"]["f2"]["conditional_outcome"]["paths"],
+        outcome["f2"]["paths"]
+    );
+    assert_eq!(
+        r["current_usdt"]["f2"]["conditional_outcome"]["paths"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        r["current_usdt"]["f2"]["conditional_outcome"]["known_funding"],
+        outcome["f2"]["known_funding"]
+    );
+    assert!(r["current_usdt"]["f2"]["equity"].is_null());
+    assert!(r["current_usdt"]["f2"]["components"].is_null());
+}

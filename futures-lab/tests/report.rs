@@ -33,6 +33,17 @@ fn fixture_with(
     short: bool,
     anchor: u64,
 ) -> std::path::PathBuf {
+    fixture_with_funding(root, hours, missing, short, anchor, None)
+}
+
+fn fixture_with_funding(
+    root: &Path,
+    hours: u64,
+    missing: Option<u64>,
+    short: bool,
+    anchor: u64,
+    settled_rate: Option<&str>,
+) -> std::path::PathBuf {
     let partition = DatasetPartition::Preparation;
     let end = BASE + hours * HOUR;
     let cutoff = (end + HOUR).max(BASE + 30 * HOUR);
@@ -63,6 +74,20 @@ fn fixture_with(
                     else {json!({"open":o,"high":h,"low":l,"close":c,"volume_base":"1","turnover_quote":"100"})},
             }));
         }
+    }
+    if let Some(rate) = settled_rate {
+        let at = BASE + 24 * HOUR;
+        records.push(Ok(DatasetRecord {
+            source_ref: "synthetic-settled-funding".into(),
+            source_sha256: "d".repeat(64),
+            sequence: 1,
+            symbol: "ETHUSDT".into(),
+            kind: DatasetRecordKind::SettledFunding,
+            start_ms: at,
+            effective_at_ms: at,
+            available_at_ms: cutoff,
+            payload: json!({"settled_rate":rate}),
+        }));
     }
     let pin = seal_dataset(
         root,
@@ -268,4 +293,137 @@ fn known_below_target_week_is_not_erased_by_later_unknown() {
     assert_eq!(r["f1"]["below_target"], 1);
     assert_eq!(r["f1"]["unknown"], 1);
     assert_eq!(r["f1"]["target_status"], "not_met_in_scenario");
+}
+
+#[test]
+fn recorded_cost_components_are_not_charged_twice() {
+    use rust_decimal::Decimal;
+    let root = tempfile::tempdir().unwrap();
+    let journal = fixture_with(root.path(), 168, None, true, BASE);
+    let r = report(&journal);
+    let rows = journal_rows(&journal);
+    let valuation = &rows[rows.len() - 2]["report"]["financial"]["f1"]["valuation"];
+    let components = &r["current_usdt"]["f1"]["components"];
+    for field in ["gross_pnl", "opening_fee", "closing_fee", "funding"] {
+        assert_eq!(components[field], valuation[field], "{field}");
+    }
+    assert_eq!(r["weeks"][0]["closing"]["f1"]["components"], *components);
+    let d = |v: &Value| v.as_str().unwrap().parse::<Decimal>().unwrap();
+    let expected = Decimal::from(100) + d(&components["gross_pnl"])
+        - d(&components["opening_fee"])
+        - d(&components["closing_fee"])
+        + d(&components["funding"]["minimum"]);
+    assert_eq!(d(&r["current_usdt"]["f1"]["equity"]["minimum"]), expected);
+    let dd = &r["f1"]["drawdown"];
+    assert_eq!(
+        d(&dd["maximum_sampled_fraction"]["minimum"]),
+        Decimal::ONE - expected / Decimal::from(100)
+    );
+    assert_eq!(dd["risk_path_verified"], false);
+}
+
+#[test]
+fn flat_assumption_and_missing_sample_are_distinct_in_drawdown() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = fixture(root.path(), 168, Some(40));
+    let r = report(&journal);
+    assert_eq!(r["current_usdt"]["f1"]["components"]["opening_fee"], "0");
+    assert_eq!(r["current_usdt"]["f1"]["components"]["closing_fee"], "0");
+    assert_eq!(
+        r["f1"]["drawdown"]["maximum_sampled_fraction"]["minimum"],
+        "0"
+    );
+    assert_eq!(r["weeks"][0]["missing_market_hours"], 1);
+    assert_eq!(r["f1"]["drawdown"]["uncertain_observations"], 2);
+    assert_eq!(r["f1"]["drawdown"]["complete_sampled_curve"], false);
+}
+
+#[test]
+fn open_awaiting_valuation_does_not_invent_fee_breakdown() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = fixture_with(root.path(), 21, None, true, BASE);
+    let r = report(&journal);
+    assert!(r["current_usdt"]["f1"]["components"].is_null());
+    assert_eq!(r["f1"]["drawdown"]["complete_sampled_curve"], false);
+}
+
+fn reseal(rows: &mut [Value], journal: &Path) {
+    use sha2::{Digest, Sha256};
+    let last = rows.len() - 1;
+    let mut prefix = Vec::new();
+    for row in &rows[..last] {
+        prefix.extend(serde_json::to_vec(row).unwrap());
+        prefix.push(b'\n');
+    }
+    rows[last]["prefix_sha256"] = json!(hex::encode(Sha256::digest(&prefix)));
+    prefix.extend(serde_json::to_vec(&rows[last]).unwrap());
+    prefix.push(b'\n');
+    fs::write(journal, prefix).unwrap();
+    assert!(run(&[journal], "verify-screen").status.success());
+}
+
+#[test]
+fn report_rejects_resealed_cost_components_inconsistent_with_equity() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = fixture_with(root.path(), 22, None, true, BASE);
+    let mut rows = journal_rows(&journal);
+    let len = rows.len();
+    let valuation = &mut rows[len - 2]["report"]["financial"]["f1"]["valuation"];
+    assert!(!valuation["equity"].is_null());
+    valuation["opening_fee"] = json!("500");
+    reseal(&mut rows, &journal);
+    let result = run(&[&journal], "report");
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+}
+
+#[test]
+fn unknown_resolution_after_last_observation_is_not_a_complete_curve() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = fixture_with(root.path(), 21, None, true, BASE);
+    let mut rows = journal_rows(&journal);
+    let len = rows.len();
+    assert_eq!(rows[len - 2]["kind"], "resolution");
+    rows[len - 2]["report"]["position"] = Value::Null;
+    rows[len - 2]["report"]["entry"]["entry"]["outcome"] = json!("unknown");
+    rows[len - 1]["summary"]["conditional_openings"] = json!(0);
+    rows[len - 1]["summary"]["position_unresolved"] = json!(false);
+    reseal(&mut rows, &journal);
+    let r = report(&journal);
+    assert_eq!(r["f1"]["drawdown"]["uncertain_resolutions"], 1);
+    assert_eq!(r["f1"]["drawdown"]["complete_sampled_curve"], false);
+}
+
+#[test]
+fn positive_and_negative_settled_funding_keep_recorded_sign_and_range() {
+    use rust_decimal::Decimal;
+    for rate in ["0.0001", "-0.0001"] {
+        let root = tempfile::tempdir().unwrap();
+        let journal = fixture_with_funding(root.path(), 26, None, true, BASE, Some(rate));
+        let rows = journal_rows(&journal);
+        let valuation = &rows[rows.len() - 2]["report"]["financial"]["f1"]["valuation"];
+        assert!(!valuation.is_null());
+        let r = report(&journal);
+        let components = &r["current_usdt"]["f1"]["components"];
+        assert_eq!(components["funding"], valuation["funding"]);
+        let d = |v: &Value| v.as_str().unwrap().parse::<Decimal>().unwrap();
+        let minimum = d(&components["funding"]["minimum"]);
+        let maximum = d(&components["funding"]["maximum"]);
+        if rate.starts_with('-') {
+            assert!(maximum < Decimal::ZERO);
+        } else {
+            assert!(minimum > Decimal::ZERO);
+        }
+        let base = Decimal::from(100) + d(&components["gross_pnl"])
+            - d(&components["opening_fee"])
+            - d(&components["closing_fee"]);
+        assert_eq!(
+            d(&r["current_usdt"]["f1"]["equity"]["minimum"]),
+            base + minimum
+        );
+        assert_eq!(
+            d(&r["current_usdt"]["f1"]["equity"]["maximum"]),
+            base + maximum
+        );
+    }
 }
