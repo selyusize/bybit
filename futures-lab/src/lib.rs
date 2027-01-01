@@ -117,3 +117,11 @@ pub use simulation::entity::screen::{
     ScreenArchiveClock, ScreenArchiveEntryReport, ScreenArchiveHeader, ScreenArchiveInput,
     ScreenArchiveReport, ScreenArchiveRequest, ScreenArchiveSource, ScreenArchiveUnknown,
 };
+
+pub use bootstrap::assess_screen_size;
+pub use simulation::entity::screen::{
+    ScreenSizingCandidate, ScreenSizingCapital, ScreenSizingDisposition, ScreenSizingFunding,
+    ScreenSizingLot, ScreenSizingMarginProxy, ScreenSizingPrices, ScreenSizingReason,
+    ScreenSizingReport, ScreenSizingRequest, ScreenSizingSpecProof, ScreenSizingUnknown,
+    ScreenTermProof,
+};

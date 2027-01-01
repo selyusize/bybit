@@ -40,3 +40,5 @@ pub(crate) mod observe_screen_archive;
 pub(crate) mod observe_screen_archive_entry;
 
 pub(crate) mod resolve_screen_archive_entry;
+
+pub(crate) mod assess_screen_size;

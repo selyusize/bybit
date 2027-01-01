@@ -331,6 +331,20 @@ fn path_trigger(
     None
 }
 
+pub(super) fn adverse_price(
+    price: Decimal,
+    adverse_fraction: Decimal,
+    tick_size: Decimal,
+    buy: bool,
+) -> Result<Decimal, Error> {
+    let factor = if buy {
+        add(Decimal::ONE, adverse_fraction)?
+    } else {
+        sub(Decimal::ONE, adverse_fraction)?
+    };
+    multiply(units(multiply(price, factor)?, tick_size, buy)?, tick_size)
+}
+
 fn evaluate_path(
     p: &ScreenOpenPosition,
     costs: Option<&ScreenCosts>,
@@ -358,15 +372,7 @@ fn evaluate_path(
         return Ok(result);
     };
     let buy = p.side == PositionSide::Short;
-    let factor = if buy {
-        add(Decimal::ONE, c.adverse_fraction)?
-    } else {
-        sub(Decimal::ONE, c.adverse_fraction)?
-    };
-    let proxy = multiply(
-        units(multiply(t.mark_price, factor)?, c.tick_size, buy)?,
-        c.tick_size,
-    )?;
+    let proxy = adverse_price(t.mark_price, c.adverse_fraction, c.tick_size, buy)?;
     if proxy <= Decimal::ZERO {
         result.unpriced = Some(ScreenUnpriced::ProxyPriceInvalid);
         return Ok(result);

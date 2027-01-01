@@ -981,3 +981,10 @@ pub fn create_screen_archive_entries(
         failed: false,
     })
 }
+
+pub fn assess_screen_size(
+    input: crate::ScreenSizingRequest<'_>,
+) -> Result<crate::ScreenSizingReport, Error> {
+    use crate::simulation::command::assess_screen_size::{Command, Handler};
+    Handler.handle(Command { input })
+}

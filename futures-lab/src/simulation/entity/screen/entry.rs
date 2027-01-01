@@ -131,6 +131,23 @@ fn next_boundary(time_ms: u64, interval_ms: u64) -> Result<u64, Error> {
     }
 }
 
+pub(super) fn entry_limit_price(
+    reference: Decimal,
+    tick_size: Decimal,
+    buy: bool,
+) -> Result<Decimal, Error> {
+    let cap = Decimal::new(2, 3);
+    let factor = if buy {
+        add(Decimal::ONE, cap)?
+    } else {
+        sub(Decimal::ONE, cap)?
+    };
+    multiply(
+        units(multiply(reference, factor)?, tick_size, !buy)?,
+        tick_size,
+    )
+}
+
 fn assess_price(
     input: ScreenEntryInput<'_>,
     candidate: &ScreenCandidatePlan,
@@ -178,29 +195,9 @@ fn assess_price(
         .as_ref()
         .ok_or(Error::InvalidScreen)?;
     let buy = candidate.side == PositionSide::Long;
-    let adverse = if buy {
-        add(Decimal::ONE, costs.adverse_fraction)?
-    } else {
-        sub(Decimal::ONE, costs.adverse_fraction)?
-    };
-    let cap = Decimal::new(2, 3);
-    let limit_factor = if buy {
-        add(Decimal::ONE, cap)?
-    } else {
-        sub(Decimal::ONE, cap)?
-    };
-    let price_proxy = multiply(
-        units(multiply(source_price, adverse)?, costs.tick_size, buy)?,
-        costs.tick_size,
-    )?;
-    let limit_price = multiply(
-        units(
-            multiply(candidate.reference_proxy, limit_factor)?,
-            costs.tick_size,
-            !buy,
-        )?,
-        costs.tick_size,
-    )?;
+    let price_proxy =
+        super::screen::adverse_price(source_price, costs.adverse_fraction, costs.tick_size, buy)?;
+    let limit_price = entry_limit_price(candidate.reference_proxy, costs.tick_size, buy)?;
     report.attempt = Some(ScreenEntryAttempt {
         source_price,
         point: point.clone(),
