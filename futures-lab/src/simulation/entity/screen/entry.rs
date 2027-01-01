@@ -110,8 +110,12 @@ pub struct ScreenEntryReport {
 }
 
 pub(crate) struct EntryState {
-    scenario: ScreenEntryScenario,
     candidate: CandidateState,
+    resolution: EntryResolution,
+}
+
+pub(super) struct EntryResolution {
+    scenario: ScreenEntryScenario,
     pending: Option<ScreenCandidateReport>,
     last_time_ms: u64,
 }
@@ -251,17 +255,9 @@ impl EntryState {
         latency: ScreenLatency,
         scenario: ScreenEntryScenario,
     ) -> Result<Self, Error> {
-        if scenario.registered_at_ms == 0
-            || scenario.registered_at_ms > start_ms
-            || !receipt(&scenario.source_ref)
-        {
-            return Err(Error::InvalidScreen);
-        }
         Ok(Self {
-            scenario,
             candidate: CandidateState::new(symbol, availability, start_ms, latency)?,
-            pending: None,
-            last_time_ms: 0,
+            resolution: EntryResolution::new(scenario, start_ms)?,
         })
     }
 
@@ -269,18 +265,55 @@ impl EntryState {
         &mut self,
         input: ScreenCandidateInput<'_>,
     ) -> Result<ScreenCandidateReport, Error> {
-        if self.pending.is_some() || input.decision_at_ms < self.last_time_ms {
-            return Err(Error::InvalidScreen);
-        }
+        self.resolution.check_next(input.decision_at_ms)?;
         let report = self.candidate.observe(input)?;
-        self.last_time_ms = report.decision_at_ms;
-        if report.candidate.is_some() {
-            self.pending = Some(report.clone());
-        }
+        self.resolution.accept(&report)?;
         Ok(report)
     }
 
     pub(crate) fn resolve(
+        &mut self,
+        input: ScreenEntryInput<'_>,
+    ) -> Result<ScreenEntryReport, Error> {
+        self.resolution.resolve(input)
+    }
+}
+
+impl EntryResolution {
+    pub(super) fn new(
+        scenario: ScreenEntryScenario,
+        registration_deadline_ms: u64,
+    ) -> Result<Self, Error> {
+        if scenario.registered_at_ms == 0
+            || scenario.registered_at_ms > registration_deadline_ms
+            || !receipt(&scenario.source_ref)
+        {
+            return Err(Error::InvalidScreen);
+        }
+        Ok(Self {
+            scenario,
+            pending: None,
+            last_time_ms: 0,
+        })
+    }
+
+    pub(super) fn check_next(&self, decision_at_ms: u64) -> Result<(), Error> {
+        if self.pending.is_some() || decision_at_ms < self.last_time_ms {
+            return Err(Error::InvalidScreen);
+        }
+        Ok(())
+    }
+
+    pub(super) fn accept(&mut self, report: &ScreenCandidateReport) -> Result<(), Error> {
+        self.check_next(report.decision_at_ms)?;
+        self.last_time_ms = report.decision_at_ms;
+        if report.candidate.is_some() {
+            self.pending = Some(report.clone());
+        }
+        Ok(())
+    }
+
+    pub(super) fn resolve(
         &mut self,
         input: ScreenEntryInput<'_>,
     ) -> Result<ScreenEntryReport, Error> {
@@ -290,7 +323,11 @@ impl EntryState {
         }
         let candidate = row.candidate.as_ref().ok_or(Error::InvalidScreen)?;
         let mut report = ScreenEntryReport {
-            model_version: "F1-screen-entry-proxy-v1",
+            model_version: if row.model_version == "F1-screen-candidate-assumed-v1" {
+                "F1-screen-entry-proxy-assumed-v1"
+            } else {
+                "F1-screen-entry-proxy-v1"
+            },
             scenario: self.scenario.clone(),
             candidate: row.clone(),
             as_of_ms: input.as_of_ms,

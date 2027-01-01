@@ -24,3 +24,11 @@ pub use entry::{
     ScreenEntryPriceModel, ScreenEntryPricePoint, ScreenEntryReason, ScreenEntryReport,
     ScreenEntryScenario,
 };
+
+mod archive;
+
+pub(crate) use archive::{ArchiveEntryState, ArchiveState};
+pub use archive::{
+    ScreenArchiveClock, ScreenArchiveEntryReport, ScreenArchiveHeader, ScreenArchiveInput,
+    ScreenArchiveReport, ScreenArchiveRequest, ScreenArchiveSource, ScreenArchiveUnknown,
+};

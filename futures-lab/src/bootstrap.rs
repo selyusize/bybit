@@ -885,3 +885,99 @@ pub fn create_screen_entries(
         failed: false,
     })
 }
+
+pub struct ScreenArchiveSession<'a> {
+    state: crate::simulation::entity::screen::ArchiveState<'a>,
+    failed: bool,
+}
+
+impl ScreenArchiveSession<'_> {
+    pub fn header(&self) -> &crate::ScreenArchiveHeader {
+        self.state.header()
+    }
+
+    pub fn observe(
+        &mut self,
+        input: crate::ScreenArchiveInput<'_>,
+    ) -> Result<crate::ScreenArchiveReport, Error> {
+        use crate::simulation::command::observe_screen_archive::{Command, Handler};
+        if self.failed {
+            return Err(Error::InvalidScreen);
+        }
+        let result = Handler.handle(Command {
+            state: &mut self.state,
+            input,
+        });
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+pub fn create_screen_archive_candidates(
+    dataset: &crate::VerifiedDataset,
+    request: crate::ScreenArchiveRequest,
+) -> Result<ScreenArchiveSession<'_>, Error> {
+    Ok(ScreenArchiveSession {
+        state: crate::simulation::entity::screen::ArchiveState::new(dataset, request)?,
+        failed: false,
+    })
+}
+
+pub struct ScreenArchiveEntrySession<'a> {
+    state: crate::simulation::entity::screen::ArchiveEntryState<'a>,
+    failed: bool,
+}
+
+impl ScreenArchiveEntrySession<'_> {
+    pub fn header(&self) -> &crate::ScreenArchiveHeader {
+        self.state.header()
+    }
+
+    pub fn observe(
+        &mut self,
+        input: crate::ScreenArchiveInput<'_>,
+    ) -> Result<crate::ScreenArchiveReport, Error> {
+        use crate::simulation::command::observe_screen_archive_entry::{Command, Handler};
+        if self.failed {
+            return Err(Error::InvalidScreen);
+        }
+        let result = Handler.handle(Command {
+            state: &mut self.state,
+            input,
+        });
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    pub fn resolve(&mut self, as_of_ms: u64) -> Result<crate::ScreenArchiveEntryReport, Error> {
+        use crate::simulation::command::resolve_screen_archive_entry::{Command, Handler};
+        if self.failed {
+            return Err(Error::InvalidScreen);
+        }
+        let result = Handler.handle(Command {
+            state: &mut self.state,
+            as_of_ms,
+        });
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+pub fn create_screen_archive_entries(
+    dataset: &crate::VerifiedDataset,
+    request: crate::ScreenArchiveRequest,
+    scenario: crate::ScreenEntryScenario,
+) -> Result<ScreenArchiveEntrySession<'_>, Error> {
+    Ok(ScreenArchiveEntrySession {
+        state: crate::simulation::entity::screen::ArchiveEntryState::new(
+            dataset, request, scenario,
+        )?,
+        failed: false,
+    })
+}

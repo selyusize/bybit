@@ -1,0 +1,416 @@
+use super::{
+    ScreenCandidateInput, ScreenCandidateReport, ScreenCosts, ScreenEntryInput, ScreenEntryOutcome,
+    ScreenEntryPriceModel, ScreenEntryReport, ScreenEntryScenario, ScreenLatency,
+    candidate::CandidateState, entry::EntryResolution, screen::receipt,
+};
+use crate::{
+    Error,
+    simulation::entity::{
+        candle_history::{Candle, CandleKind, CandleValues},
+        dataset::{
+            DatasetAvailability, DatasetClass, DatasetPartition, DatasetRange, DatasetRecord,
+            DatasetRecordKind, DatasetRef, VerifiedDataset,
+        },
+        trend::TrendExposure,
+    },
+};
+use rust_decimal::Decimal;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+const HOUR_MS: u64 = 3_600_000;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ScreenArchiveClock {
+    pub scenario_id: String,
+    pub registered_at_ms: u64,
+    pub archive_as_of_ms: u64,
+    pub contract_delay_ms: u64,
+    pub mark_delay_ms: u64,
+    pub decision_delay_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ScreenArchiveRequest {
+    pub symbol: String,
+    pub start_ms: u64,
+    pub end_exclusive_ms: u64,
+    pub latency: ScreenLatency,
+    pub clock: ScreenArchiveClock,
+    pub run_as_of_ms: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct ScreenArchiveInput<'a> {
+    pub expected_start_ms: u64,
+    pub costs: Option<&'a ScreenCosts>,
+    pub exposure: TrendExposure,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ScreenArchiveHeader {
+    pub model_version: &'static str,
+    pub dataset: DatasetRef,
+    pub data_sha256: String,
+    pub source_availability: DatasetAvailability,
+    pub request: ScreenArchiveRequest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry_scenario: Option<ScreenEntryScenario>,
+    pub confirmation_eligible: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenArchiveUnknown {
+    MissingFromSnapshot,
+    ModeledUnavailable,
+    Excluded,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ScreenArchiveSource {
+    pub record: DatasetRecord,
+    pub modeled_available_at_ms: u64,
+    pub equivalent_records: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ScreenArchiveReport {
+    pub model_version: &'static str,
+    pub source_availability: DatasetAvailability,
+    pub clock: ScreenArchiveClock,
+    pub contract_source: Option<ScreenArchiveSource>,
+    pub contract_unknown: Option<ScreenArchiveUnknown>,
+    pub mark_source: Option<ScreenArchiveSource>,
+    pub mark_unknown: Option<ScreenArchiveUnknown>,
+    pub row: ScreenCandidateReport,
+    pub confirmation_eligible: bool,
+}
+
+struct Projection {
+    candle: Option<Candle>,
+    source: Option<ScreenArchiveSource>,
+    unknown: Option<ScreenArchiveUnknown>,
+}
+
+pub(crate) struct ArchiveState<'a> {
+    header: ScreenArchiveHeader,
+    exclusions: &'a [DatasetRange],
+    contract: BTreeMap<u64, Vec<&'a DatasetRecord>>,
+    mark: BTreeMap<u64, Vec<&'a DatasetRecord>>,
+    candidate: CandidateState,
+    next_start_ms: u64,
+}
+
+fn unknown(reason: ScreenArchiveUnknown) -> Projection {
+    Projection {
+        candle: None,
+        source: None,
+        unknown: Some(reason),
+    }
+}
+
+fn decimal(payload: &Value, key: &str) -> Result<Decimal, Error> {
+    let value = payload
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or(Error::InvalidScreen)?;
+    Decimal::from_str_exact(value).map_err(|_| Error::InvalidScreen)
+}
+
+fn optional_decimal(payload: &Value, key: &str) -> Result<Option<Decimal>, Error> {
+    match payload.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => decimal(payload, key).map(Some),
+    }
+}
+
+fn values(record: &DatasetRecord, kind: CandleKind) -> Result<CandleValues, Error> {
+    let p = &record.payload;
+    let v = CandleValues {
+        open: decimal(p, "open")?,
+        high: decimal(p, "high")?,
+        low: decimal(p, "low")?,
+        close: decimal(p, "close")?,
+        volume_base: optional_decimal(p, "volume_base")?,
+        turnover_quote: optional_decimal(p, "turnover_quote")?,
+    };
+    if !v.valid(kind) {
+        return Err(Error::InvalidScreen);
+    }
+    Ok(v)
+}
+
+fn key(record: &DatasetRecord) -> (u64, &str, u64, &str) {
+    (
+        record.available_at_ms,
+        &record.source_ref,
+        record.sequence,
+        &record.source_sha256,
+    )
+}
+
+fn project(
+    records: Option<&[&DatasetRecord]>,
+    kind: CandleKind,
+    modeled_available_at_ms: u64,
+    decision_at_ms: u64,
+) -> Result<Projection, Error> {
+    if modeled_available_at_ms > decision_at_ms {
+        return Ok(unknown(ScreenArchiveUnknown::ModeledUnavailable));
+    }
+    let Some(records) = records else {
+        return Ok(unknown(ScreenArchiveUnknown::MissingFromSnapshot));
+    };
+    let selected = records
+        .iter()
+        .copied()
+        .min_by(|a, b| key(a).cmp(&key(b)))
+        .ok_or(Error::InvalidScreen)?;
+    let v = values(selected, kind)?;
+    for record in records {
+        if values(record, kind)? != v {
+            return Err(Error::InvalidScreen);
+        }
+    }
+    Ok(Projection {
+        candle: Some(Candle {
+            start_ms: selected.start_ms,
+            effective_at_ms: selected.effective_at_ms,
+            available_at_ms: modeled_available_at_ms,
+            values: v,
+            receipt: format!(
+                "screen-assumed:{}:{}:{}",
+                selected.source_ref, selected.sequence, selected.source_sha256
+            ),
+        }),
+        source: Some(ScreenArchiveSource {
+            record: selected.clone(),
+            modeled_available_at_ms,
+            equivalent_records: records.len(),
+        }),
+        unknown: None,
+    })
+}
+
+impl<'a> ArchiveState<'a> {
+    pub(crate) fn new(
+        dataset: &'a VerifiedDataset,
+        request: ScreenArchiveRequest,
+    ) -> Result<Self, Error> {
+        let manifest = dataset.manifest();
+        let spec = &manifest.spec;
+        let clock = &request.clock;
+        if dataset.reference().partition == DatasetPartition::SealedControl
+            || spec.partition == DatasetPartition::SealedControl
+            || spec.data_class != DatasetClass::PublicHistorical
+            || spec.availability_model != DatasetAvailability::RestReceipt
+            || request.start_ms == 0
+            || !request.start_ms.is_multiple_of(HOUR_MS)
+            || !request.end_exclusive_ms.is_multiple_of(HOUR_MS)
+            || request.start_ms >= request.end_exclusive_ms
+            || request.start_ms < spec.start_ms
+            || request.end_exclusive_ms > spec.end_exclusive_ms
+            || !receipt(&clock.scenario_id)
+            || clock.registered_at_ms == 0
+            || clock.registered_at_ms > request.run_as_of_ms
+            || clock.archive_as_of_ms < request.end_exclusive_ms
+            || clock.archive_as_of_ms > request.run_as_of_ms
+            || request
+                .end_exclusive_ms
+                .checked_add(clock.decision_delay_ms)
+                .is_none_or(|last_decision| last_decision > request.run_as_of_ms)
+            || clock.contract_delay_ms > HOUR_MS
+            || clock.mark_delay_ms > HOUR_MS
+            || clock.decision_delay_ms > HOUR_MS
+        {
+            return Err(Error::InvalidScreen);
+        }
+        let candidate = CandidateState::new(
+            &request.symbol,
+            DatasetAvailability::RestReceipt,
+            request.start_ms,
+            request.latency,
+        )?;
+        let mut contract: BTreeMap<u64, Vec<&DatasetRecord>> = BTreeMap::new();
+        let mut mark: BTreeMap<u64, Vec<&DatasetRecord>> = BTreeMap::new();
+        for r in dataset.records() {
+            if r.symbol != request.symbol
+                || r.start_ms < request.start_ms
+                || r.start_ms >= request.end_exclusive_ms
+                || r.start_ms.checked_add(HOUR_MS) != Some(r.effective_at_ms)
+                || r.available_at_ms > clock.archive_as_of_ms
+            {
+                continue;
+            }
+            match r.kind {
+                DatasetRecordKind::ContractCandle => {
+                    contract.entry(r.start_ms).or_default().push(r)
+                }
+                DatasetRecordKind::MarkCandle => mark.entry(r.start_ms).or_default().push(r),
+                _ => {}
+            }
+        }
+        let next_start_ms = request.start_ms;
+        Ok(Self {
+            header: ScreenArchiveHeader {
+                model_version: "F1-screen-archive-assumed-v1",
+                dataset: dataset.reference().clone(),
+                data_sha256: manifest.data_sha256.clone(),
+                source_availability: DatasetAvailability::RestReceipt,
+                request,
+                entry_scenario: None,
+                confirmation_eligible: false,
+            },
+            exclusions: &spec.exclusions,
+            contract,
+            mark,
+            candidate,
+            next_start_ms,
+        })
+    }
+
+    pub(crate) fn header(&self) -> &ScreenArchiveHeader {
+        &self.header
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        input: ScreenArchiveInput<'_>,
+    ) -> Result<ScreenArchiveReport, Error> {
+        let start = input.expected_start_ms;
+        if start != self.next_start_ms || start >= self.header.request.end_exclusive_ms {
+            return Err(Error::InvalidScreen);
+        }
+        let end = start.checked_add(HOUR_MS).ok_or(Error::Arithmetic)?;
+        let clock = &self.header.request.clock;
+        let decision_at_ms = end
+            .checked_add(clock.decision_delay_ms)
+            .ok_or(Error::Arithmetic)?;
+        let excluded = self
+            .exclusions
+            .iter()
+            .any(|range| start < range.end_exclusive_ms && range.start_ms < end);
+        let (contract, mark) = if excluded {
+            (
+                unknown(ScreenArchiveUnknown::Excluded),
+                unknown(ScreenArchiveUnknown::Excluded),
+            )
+        } else {
+            (
+                project(
+                    self.contract.get(&start).map(Vec::as_slice),
+                    CandleKind::Contract,
+                    end.checked_add(clock.contract_delay_ms)
+                        .ok_or(Error::Arithmetic)?,
+                    decision_at_ms,
+                )?,
+                project(
+                    self.mark.get(&start).map(Vec::as_slice),
+                    CandleKind::Mark,
+                    end.checked_add(clock.mark_delay_ms)
+                        .ok_or(Error::Arithmetic)?,
+                    decision_at_ms,
+                )?,
+            )
+        };
+        let mut row = self.candidate.observe(ScreenCandidateInput {
+            expected_start_ms: start,
+            decision_at_ms,
+            contract: contract.candle.as_ref(),
+            mark: mark.candle.as_ref(),
+            costs: input.costs,
+            exposure: input.exposure,
+        })?;
+        row.model_version = "F1-screen-candidate-assumed-v1";
+        if let Some(trend) = &mut row.trend {
+            trend.model_version = "F1-001-trend-screen-assumed-v1";
+        }
+        self.next_start_ms = end;
+        Ok(ScreenArchiveReport {
+            model_version: "F1-screen-archive-assumed-v1",
+            source_availability: DatasetAvailability::RestReceipt,
+            clock: clock.clone(),
+            contract_source: contract.source,
+            contract_unknown: contract.unknown,
+            mark_source: mark.source,
+            mark_unknown: mark.unknown,
+            row,
+            confirmation_eligible: false,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ScreenArchiveEntryReport {
+    pub model_version: &'static str,
+    pub archive_candidate: ScreenArchiveReport,
+    pub entry: ScreenEntryReport,
+    pub confirmation_eligible: bool,
+}
+
+pub(crate) struct ArchiveEntryState<'a> {
+    archive: ArchiveState<'a>,
+    resolution: EntryResolution,
+    pending: Option<ScreenArchiveReport>,
+}
+
+impl<'a> ArchiveEntryState<'a> {
+    pub(crate) fn new(
+        dataset: &'a VerifiedDataset,
+        request: ScreenArchiveRequest,
+        scenario: ScreenEntryScenario,
+    ) -> Result<Self, Error> {
+        if scenario.price_model != ScreenEntryPriceModel::ReferenceProxy {
+            return Err(Error::InvalidScreen);
+        }
+        let resolution = EntryResolution::new(scenario.clone(), request.run_as_of_ms)?;
+        let mut archive = ArchiveState::new(dataset, request)?;
+        archive.header.entry_scenario = Some(scenario);
+        Ok(Self {
+            archive,
+            resolution,
+            pending: None,
+        })
+    }
+
+    pub(crate) fn header(&self) -> &ScreenArchiveHeader {
+        self.archive.header()
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        input: ScreenArchiveInput<'_>,
+    ) -> Result<ScreenArchiveReport, Error> {
+        if self.pending.is_some() {
+            return Err(Error::InvalidScreen);
+        }
+        let report = self.archive.observe(input)?;
+        self.resolution.accept(&report.row)?;
+        if report.row.candidate.is_some() {
+            self.pending = Some(report.clone());
+        }
+        Ok(report)
+    }
+
+    pub(crate) fn resolve(&mut self, as_of_ms: u64) -> Result<ScreenArchiveEntryReport, Error> {
+        if as_of_ms > self.archive.header.request.run_as_of_ms {
+            return Err(Error::InvalidScreen);
+        }
+        let archive_candidate = self.pending.as_ref().ok_or(Error::InvalidScreen)?.clone();
+        let entry = self.resolution.resolve(ScreenEntryInput {
+            as_of_ms,
+            price: None,
+        })?;
+        if entry.outcome != ScreenEntryOutcome::Pending {
+            self.pending = None;
+        }
+        Ok(ScreenArchiveEntryReport {
+            model_version: "F1-screen-archive-entry-assumed-v1",
+            archive_candidate,
+            entry,
+            confirmation_eligible: false,
+        })
+    }
+}

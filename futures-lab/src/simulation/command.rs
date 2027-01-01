@@ -34,3 +34,9 @@ pub(crate) mod observe_screen_candidate;
 pub(crate) mod observe_screen_entry;
 
 pub(crate) mod resolve_screen_entry;
+
+pub(crate) mod observe_screen_archive;
+
+pub(crate) mod observe_screen_archive_entry;
+
+pub(crate) mod resolve_screen_archive_entry;

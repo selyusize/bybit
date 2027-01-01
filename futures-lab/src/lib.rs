@@ -108,3 +108,12 @@ pub use simulation::entity::screen::{
     ScreenEntryPriceModel, ScreenEntryPricePoint, ScreenEntryReason, ScreenEntryReport,
     ScreenEntryScenario,
 };
+
+pub use bootstrap::{
+    ScreenArchiveEntrySession, ScreenArchiveSession, create_screen_archive_candidates,
+    create_screen_archive_entries,
+};
+pub use simulation::entity::screen::{
+    ScreenArchiveClock, ScreenArchiveEntryReport, ScreenArchiveHeader, ScreenArchiveInput,
+    ScreenArchiveReport, ScreenArchiveRequest, ScreenArchiveSource, ScreenArchiveUnknown,
+};
