@@ -28,3 +28,5 @@ pub(crate) mod assess_f1_size;
 pub(crate) mod record_limits;
 
 pub(crate) mod assess_screen_bar;
+
+pub(crate) mod observe_screen_candidate;

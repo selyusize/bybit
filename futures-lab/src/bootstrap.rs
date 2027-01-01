@@ -781,3 +781,45 @@ pub fn assess_screen_bar(
     use crate::simulation::command::assess_screen_bar::{Command, Handler};
     Handler.handle(Command { input })
 }
+
+pub struct ScreenCandidateSession {
+    state: crate::simulation::entity::screen::CandidateState,
+    failed: bool,
+}
+
+impl ScreenCandidateSession {
+    pub fn observe(
+        &mut self,
+        input: crate::ScreenCandidateInput<'_>,
+    ) -> Result<crate::ScreenCandidateReport, Error> {
+        use crate::simulation::command::observe_screen_candidate::{Command, Handler};
+        if self.failed {
+            return Err(Error::InvalidScreen);
+        }
+        let result = Handler.handle(Command {
+            state: &mut self.state,
+            input,
+        });
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+pub fn create_screen_candidates(
+    symbol: &str,
+    availability: crate::DatasetAvailability,
+    start_ms: u64,
+    latency: crate::ScreenLatency,
+) -> Result<ScreenCandidateSession, Error> {
+    Ok(ScreenCandidateSession {
+        state: crate::simulation::entity::screen::CandidateState::new(
+            symbol,
+            availability,
+            start_ms,
+            latency,
+        )?,
+        failed: false,
+    })
+}

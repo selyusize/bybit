@@ -175,7 +175,7 @@ pub struct ScreenBarReport {
     pub funding_included: bool,
 }
 
-fn receipt(value: &str) -> bool {
+pub(super) fn receipt(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= 512
 }
 
@@ -204,11 +204,14 @@ fn valid_position(p: &ScreenOpenPosition) -> bool {
         }
 }
 
-fn known_costs(input: ScreenBarRequest<'_>) -> Result<Option<ScreenCosts>, Error> {
-    let Some(c) = input.costs else {
+pub(super) fn costs_at(
+    costs: Option<&ScreenCosts>,
+    decision_ms: u64,
+) -> Result<Option<ScreenCosts>, Error> {
+    let Some(c) = costs else {
         return Ok(None);
     };
-    if c.available_at_ms > input.position.entry_decision_ms {
+    if c.available_at_ms > decision_ms {
         return Ok(None);
     }
     if c.available_at_ms == 0
@@ -456,7 +459,7 @@ pub(crate) fn evaluate(input: ScreenBarRequest<'_>) -> Result<ScreenBarReport, E
         r.unknown = Some(ScreenUnknown::PositionNotKnownAtOpen);
         return Ok(r);
     }
-    let costs = known_costs(input)?;
+    let costs = costs_at(input.costs, input.position.entry_decision_ms)?;
     let liquidation = known_liquidation(input)?;
     let levels = levels(input.position, &liquidation);
     let v = &b.values;
