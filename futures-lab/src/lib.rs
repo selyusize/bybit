@@ -101,3 +101,10 @@ pub use simulation::entity::screen::{
     ScreenCandidateInput, ScreenCandidatePlan, ScreenCandidateReport, ScreenCandidateSkip,
     ScreenLatency,
 };
+
+pub use bootstrap::{ScreenEntrySession, create_screen_entries};
+pub use simulation::entity::screen::{
+    ScreenConditionalEntry, ScreenEntryAttempt, ScreenEntryInput, ScreenEntryOutcome,
+    ScreenEntryPriceModel, ScreenEntryPricePoint, ScreenEntryReason, ScreenEntryReport,
+    ScreenEntryScenario,
+};

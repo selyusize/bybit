@@ -823,3 +823,65 @@ pub fn create_screen_candidates(
         failed: false,
     })
 }
+
+pub struct ScreenEntrySession {
+    state: crate::simulation::entity::screen::EntryState,
+    failed: bool,
+}
+
+impl ScreenEntrySession {
+    pub fn observe(
+        &mut self,
+        input: crate::ScreenCandidateInput<'_>,
+    ) -> Result<crate::ScreenCandidateReport, Error> {
+        use crate::simulation::command::observe_screen_entry::{Command, Handler};
+        if self.failed {
+            return Err(Error::InvalidScreen);
+        }
+        let result = Handler.handle(Command {
+            state: &mut self.state,
+            input,
+        });
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    pub fn resolve(
+        &mut self,
+        input: crate::ScreenEntryInput<'_>,
+    ) -> Result<crate::ScreenEntryReport, Error> {
+        use crate::simulation::command::resolve_screen_entry::{Command, Handler};
+        if self.failed {
+            return Err(Error::InvalidScreen);
+        }
+        let result = Handler.handle(Command {
+            state: &mut self.state,
+            input,
+        });
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+pub fn create_screen_entries(
+    symbol: &str,
+    availability: crate::DatasetAvailability,
+    start_ms: u64,
+    latency: crate::ScreenLatency,
+    scenario: crate::ScreenEntryScenario,
+) -> Result<ScreenEntrySession, Error> {
+    Ok(ScreenEntrySession {
+        state: crate::simulation::entity::screen::EntryState::new(
+            symbol,
+            availability,
+            start_ms,
+            latency,
+            scenario,
+        )?,
+        failed: false,
+    })
+}

@@ -30,3 +30,7 @@ pub(crate) mod record_limits;
 pub(crate) mod assess_screen_bar;
 
 pub(crate) mod observe_screen_candidate;
+
+pub(crate) mod observe_screen_entry;
+
+pub(crate) mod resolve_screen_entry;
