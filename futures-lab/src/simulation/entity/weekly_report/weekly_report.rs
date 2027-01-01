@@ -1,4 +1,6 @@
 use super::financial::{DrawdownState, EquityComponents, SampledDrawdown};
+use super::period::{EquityRange, PeriodKind, TARGET, WeekLane, WeekStatus};
+use super::statistics::WeeklyStatistics;
 use crate::{
     Error,
     simulation::entity::{
@@ -12,23 +14,6 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 
 const WEEK_MS: u64 = 168 * HOUR_MS;
-const TARGET: Decimal = Decimal::from_parts(5, 0, 0, false, 2);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-pub struct EquityRange {
-    pub minimum: Decimal,
-    pub maximum: Decimal,
-}
-
-impl EquityRange {
-    fn point(value: Decimal) -> Self {
-        Self {
-            minimum: value,
-            maximum: value,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct LaneEquity {
     pub equity: Option<EquityRange>,
@@ -78,29 +63,6 @@ impl EquityPoint {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PeriodKind {
-    Full,
-    Partial,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WeekStatus {
-    AtOrAboveTarget,
-    BelowTarget,
-    Negative,
-    Unknown,
-    Partial,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-pub struct WeekLane {
-    pub return_fraction: Option<EquityRange>,
-    pub status: WeekStatus,
-}
-
 #[derive(Debug, Serialize)]
 pub struct WeeklyRow {
     pub start_ms: u64,
@@ -137,6 +99,7 @@ pub struct WeeklySummary {
     pub before_start_full_weeks: u64,
     pub target_status: TargetStatus,
     pub drawdown: SampledDrawdown,
+    pub statistics: WeeklyStatistics,
 }
 
 #[derive(Debug, Serialize)]
@@ -234,7 +197,7 @@ fn evaluate(
 }
 
 fn summarize<'a>(
-    weeks: impl Iterator<Item = &'a WeekLane>,
+    weeks: impl Iterator<Item = &'a WeekLane> + Clone,
     before: u64,
     drawdown: SampledDrawdown,
 ) -> WeeklySummary {
@@ -248,6 +211,7 @@ fn summarize<'a>(
         before_start_full_weeks: before,
         target_status: TargetStatus::Unknown,
         drawdown,
+        statistics: WeeklyStatistics::from_weeks(weeks.clone()),
     };
     let mut failed = false;
     for week in weeks {

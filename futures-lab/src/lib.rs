@@ -171,6 +171,6 @@ pub use simulation::entity::screen_run::{ScreenJournalSeal, ScreenRunSummary, Sc
 
 pub use simulation::entity::weekly_report::{
     EquityComponents, EquityPoint, EquityRange, EquitySource, LaneEquity, PeriodKind,
-    SampledDrawdown, ScreenWeeklyReport, TargetStatus, WeekLane, WeekStatus, WeeklyRow,
-    WeeklySummary,
+    SampledDrawdown, ScreenWeeklyReport, TargetStatus, WeekCountRange, WeekLane, WeekStatus,
+    WeeklyRow, WeeklyStatistics, WeeklySummary,
 };

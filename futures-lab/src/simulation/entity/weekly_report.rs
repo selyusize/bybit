@@ -1,11 +1,15 @@
 mod financial;
+mod period;
+pub use period::{EquityRange, PeriodKind, WeekLane, WeekStatus};
+mod statistics;
+pub use statistics::{WeekCountRange, WeeklyStatistics};
 #[allow(clippy::module_inception)]
 mod weekly_report;
 pub(crate) use financial::verify_outcome;
 pub use financial::{EquityComponents, SampledDrawdown};
 
 pub use weekly_report::{
-    EquityPoint, EquityRange, EquitySource, LaneEquity, PeriodKind, ScreenWeeklyReport,
-    TargetStatus, WeekLane, WeekStatus, WeeklyRow, WeeklySummary,
+    EquityPoint, EquitySource, LaneEquity, ScreenWeeklyReport, TargetStatus, WeeklyRow,
+    WeeklySummary,
 };
 pub(crate) use weekly_report::{Observation, ReportState};

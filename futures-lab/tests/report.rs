@@ -153,6 +153,14 @@ fn a_flat_week_stays_in_denominator() {
     assert_eq!(r["f1"]["below_target"], 2);
     assert_eq!(r["f1"]["unknown"], 0);
     assert_eq!(r["f1"]["target_status"], "not_met_in_scenario");
+    let stats = &r["f1"]["statistics"];
+    assert_eq!(stats["known_weeks"], 2);
+    assert_eq!(stats["full_weeks"], 2);
+    assert_eq!(stats["geometric_mean"]["minimum"], "0");
+    assert_eq!(stats["cumulative_return"]["maximum"], "0");
+    assert_eq!(stats["success_fraction"]["maximum"], "0");
+    assert_eq!(stats["longest_below_target"]["minimum"], 2);
+    assert_eq!(stats["longest_below_target"]["maximum"], 2);
     assert!(r["current_rub"].is_null());
 }
 
@@ -166,6 +174,14 @@ fn data_gap_is_not_counted_as_a_success_or_zero_return() {
     assert!(r["weeks"][0]["f1"]["return_fraction"].is_null());
     assert_eq!(r["f1"]["unknown"], 1);
     assert_eq!(r["f1"]["target_status"], "unknown");
+    let stats = &r["f1"]["statistics"];
+    assert_eq!(stats["full_weeks"], 1);
+    assert_eq!(stats["unknown_weeks"], 1);
+    assert!(stats["geometric_mean"].is_null());
+    assert_eq!(stats["success_fraction"]["minimum"], "0");
+    assert_eq!(stats["success_fraction"]["maximum"], "1");
+    assert_eq!(stats["longest_below_target"]["minimum"], 0);
+    assert_eq!(stats["longest_below_target"]["maximum"], 1);
 }
 
 #[test]
