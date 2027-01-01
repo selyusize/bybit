@@ -1,13 +1,15 @@
 use super::{
     ScreenArchiveEntryReport, ScreenArchiveExitReport, ScreenArchiveExitScenario,
-    ScreenArchiveFundingClock, ScreenArchiveFundingReport, ScreenArchiveHeader, ScreenArchiveInput,
-    ScreenArchiveMinuteClock, ScreenArchiveReport, ScreenArchiveRequest,
-    ScreenArchiveUnexpectedFunding, ScreenCosts, ScreenEntryInput, ScreenEntryOutcome,
-    ScreenEntryPriceModel, ScreenEntryScenario, ScreenOpenPosition, ScreenSizingCandidate,
-    ScreenSizingCapital, ScreenSizingDisposition, ScreenSizingReport, ScreenSizingRequest,
+    ScreenArchiveFinancialReport, ScreenArchiveFinancialScenario, ScreenArchiveFundingClock,
+    ScreenArchiveFundingReport, ScreenArchiveHeader, ScreenArchiveInput, ScreenArchiveMinuteClock,
+    ScreenArchiveReport, ScreenArchiveRequest, ScreenArchiveUnexpectedFunding, ScreenCosts,
+    ScreenEntryInput, ScreenEntryOutcome, ScreenEntryPriceModel, ScreenEntryScenario,
+    ScreenOpenPosition, ScreenSizingCandidate, ScreenSizingCapital, ScreenSizingDisposition,
+    ScreenSizingReport, ScreenSizingRequest,
     archive::ArchiveState,
     entry::EntryResolution,
     exit,
+    finance::{ArchiveFinancialState, FinancialInput},
     funding::ArchiveFundingState,
     mark::{ArchiveMarkState, MarkSlice, ScreenArchiveMarkReport, hourly_candle},
     screen::receipt,
@@ -67,6 +69,8 @@ pub struct ScreenArchivePositionObservation {
     pub unexpected_funding: Vec<ScreenArchiveUnexpectedFunding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit: Option<ScreenArchiveExitReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub financial: Option<ScreenArchiveFinancialReport>,
     pub pending: bool,
     pub position_unresolved: bool,
     pub confirmation_eligible: bool,
@@ -91,6 +95,7 @@ pub(crate) struct ArchivePositionState<'a> {
     open: Option<ScreenArchivePositionResolution>,
     mark: Option<ArchiveMarkState>,
     funding: Option<ArchiveFundingState>,
+    financial: Option<ArchiveFinancialState>,
 }
 
 fn flat_capital(account: &ScreenArchiveAccountScenario, decision: u64) -> ScreenSizingCapital {
@@ -192,7 +197,16 @@ impl<'a> ArchivePositionState<'a> {
             open: None,
             mark: None,
             funding: None,
+            financial: None,
         })
+    }
+
+    pub(crate) fn with_financial_scenario(
+        mut self,
+        scenario: ScreenArchiveFinancialScenario,
+    ) -> Result<Self, Error> {
+        self.archive.register_financial_scenario(scenario)?;
+        Ok(self)
     }
 
     pub(crate) fn header(&self) -> &ScreenArchiveHeader {
@@ -297,18 +311,23 @@ impl<'a> ArchivePositionState<'a> {
             (None, None) => None,
             _ => return Err(Error::InvalidScreen),
         };
-        let exit = match (
+        let mut exit = match (
             &self.open,
             &mut self.mark,
             &self.archive.header().exit_scenario,
         ) {
-            (Some(open), Some(mark), Some(scenario)) => Some(exit::evaluate(
-                open,
-                &candidate,
-                mark,
-                scenario,
-                &self.archive,
-            )?),
+            (Some(open), Some(mark), Some(scenario))
+                if self.financial.is_none()
+                    || exit::holding_due(open, candidate.row.decision_at_ms)? =>
+            {
+                Some(exit::evaluate(
+                    open,
+                    &candidate,
+                    mark,
+                    scenario,
+                    &self.archive,
+                )?)
+            }
             _ => None,
         };
         let funding_clock = self.archive.header().funding_clock.clone();
@@ -333,6 +352,36 @@ impl<'a> ArchivePositionState<'a> {
                 (_, _, None) => (Vec::new(), None, Vec::new()),
                 _ => return Err(Error::InvalidScreen),
             };
+        let financial = match (&self.open, &mut self.mark, &mut self.financial) {
+            (Some(open), Some(mark), Some(financial)) => {
+                Some(financial.observe(FinancialInput {
+                    archive: &self.archive,
+                    open,
+                    row: &candidate,
+                    mark,
+                    funding: &funding,
+                    next_funding_settlement_ms,
+                    unexpected: &unexpected_funding,
+                })?)
+            }
+            (_, _, None) => None,
+            _ => return Err(Error::InvalidScreen),
+        };
+        if exit.is_none()
+            && let (Some(open), Some(mark), Some(scenario)) = (
+                &self.open,
+                &mut self.mark,
+                &self.archive.header().exit_scenario,
+            )
+        {
+            exit = Some(exit::evaluate(
+                open,
+                &candidate,
+                mark,
+                scenario,
+                &self.archive,
+            )?);
+        }
         Ok(ScreenArchivePositionObservation {
             account: self.account.clone(),
             capital_assumption: CAPITAL_ASSUMPTION,
@@ -347,6 +396,7 @@ impl<'a> ArchivePositionState<'a> {
             next_funding_settlement_ms,
             unexpected_funding,
             exit,
+            financial,
             pending: self.pending.is_some(),
             position_unresolved: self.open.is_some(),
             confirmation_eligible: false,
@@ -403,6 +453,9 @@ impl<'a> ArchivePositionState<'a> {
             ));
             if self.archive.header().funding_clock.is_some() {
                 self.funding = Some(ArchiveFundingState::new());
+            }
+            if let Some(scenario) = &self.archive.header().financial_scenario {
+                self.financial = Some(ArchiveFinancialState::new(&report, scenario)?);
             }
             self.open = Some(report.clone());
         }

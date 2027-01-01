@@ -1,8 +1,8 @@
 use super::{
-    ScreenArchiveExitScenario, ScreenCandidateInput, ScreenCandidateReport, ScreenCosts,
-    ScreenEntryInput, ScreenEntryOutcome, ScreenEntryPriceModel, ScreenEntryReport,
-    ScreenEntryScenario, ScreenLatency, candidate::CandidateState, entry::EntryResolution,
-    screen::receipt,
+    ScreenArchiveExitScenario, ScreenArchiveFinancialScenario, ScreenCandidateInput,
+    ScreenCandidateReport, ScreenCosts, ScreenEntryInput, ScreenEntryOutcome,
+    ScreenEntryPriceModel, ScreenEntryReport, ScreenEntryScenario, ScreenLatency,
+    candidate::CandidateState, entry::EntryResolution, screen::receipt,
 };
 use crate::{
     Error,
@@ -78,6 +78,8 @@ pub struct ScreenArchiveHeader {
     pub funding_clock: Option<ScreenArchiveFundingClock>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_scenario: Option<ScreenArchiveExitScenario>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub financial_scenario: Option<ScreenArchiveFinancialScenario>,
     pub confirmation_eligible: bool,
 }
 
@@ -293,6 +295,7 @@ impl<'a> ArchiveState<'a> {
                 minute_clock: None,
                 funding_clock: None,
                 exit_scenario: None,
+                financial_scenario: None,
                 confirmation_eligible: false,
             },
             exclusions: &spec.exclusions,
@@ -324,6 +327,25 @@ impl<'a> ArchiveState<'a> {
             return Err(Error::InvalidScreen);
         }
         self.header.exit_scenario = Some(scenario);
+        Ok(())
+    }
+
+    pub(super) fn register_financial_scenario(
+        &mut self,
+        scenario: ScreenArchiveFinancialScenario,
+    ) -> Result<(), Error> {
+        if self.header.exit_scenario.is_none()
+            || self.header.funding_clock.is_none()
+            || !receipt(&scenario.source_ref)
+            || scenario.registered_at_ms == 0
+            || scenario.registered_at_ms > self.header.request.run_as_of_ms
+            || scenario.week_anchor_ms == 0
+            || scenario.week_anchor_ms > self.header.request.start_ms
+            || !scenario.week_anchor_ms.is_multiple_of(HOUR_MS)
+        {
+            return Err(Error::InvalidScreen);
+        }
+        self.header.financial_scenario = Some(scenario);
         Ok(())
     }
 

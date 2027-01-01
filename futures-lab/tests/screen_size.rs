@@ -797,6 +797,10 @@ enum MarkCase {
     ChannelFunding,
     ChannelHolding,
     ChannelHoldingMissing,
+    Financial,
+    FinancialLate,
+    FinancialSmall,
+    FinancialQuiet,
 }
 
 fn archive_mark_fixture(
@@ -820,6 +824,8 @@ fn archive_mark_fixture(
         MarkCase::HoldingBoundary | MarkCase::ChannelHolding | MarkCase::ChannelHoldingMissing
     ) {
         192
+    } else if matches!(case, MarkCase::FinancialQuiet) {
+        26
     } else {
         24
     };
@@ -837,8 +843,8 @@ fn archive_mark_fixture(
             (21, PositionSide::Long)=>("107","103","106"),
             (20, PositionSide::Short)=>("95","94","94"),
             (21, PositionSide::Short)=>("94","90","92"),
-            (22, PositionSide::Long) if matches!(case,MarkCase::Channel|MarkCase::ChannelF2Prior|MarkCase::ChannelFunding)=>("100","97","98"),
-            (22, PositionSide::Short) if matches!(case,MarkCase::Channel|MarkCase::ChannelF2Prior|MarkCase::ChannelFunding)=>("109","100","108"),
+            (22, PositionSide::Long) if matches!(case,MarkCase::Channel|MarkCase::ChannelF2Prior|MarkCase::ChannelFunding|MarkCase::Financial|MarkCase::FinancialLate|MarkCase::FinancialSmall)=>("100","97","98"),
+            (22, PositionSide::Short) if matches!(case,MarkCase::Channel|MarkCase::ChannelF2Prior|MarkCase::ChannelFunding|MarkCase::Financial|MarkCase::FinancialLate|MarkCase::FinancialSmall)=>("109","100","108"),
             (22, PositionSide::Long) if matches!(case,MarkCase::ChannelEquality)=>("100","99","99"),
             (22, PositionSide::Short) if matches!(case,MarkCase::ChannelEquality)=>("101","90","101"),
             (23, PositionSide::Long) if matches!(case,MarkCase::ChannelGap)=>("100","97","98"),
@@ -856,8 +862,9 @@ fn archive_mark_fixture(
                     189.. if matches!(case, MarkCase::HoldingBoundary | MarkCase::ChannelHolding | MarkCase::ChannelHoldingMissing) => ("104","114","90","104"),
                     22.. if matches!(case, MarkCase::HoldingBoundary | MarkCase::ChannelHolding | MarkCase::ChannelHoldingMissing) => ("104","105","103","104"),
                     22 if matches!(case, MarkCase::Funding | MarkCase::FundingLate | MarkCase::FundingMissingMark | MarkCase::FundingNegative | MarkCase::FundingConflict | MarkCase::FundingFutureRate | MarkCase::FundingDelayed | MarkCase::FundingMinute) => if side == PositionSide::Long { ("104","108","102","105") } else { ("94","95","92","94") },
+                    22.. if matches!(case,MarkCase::FinancialQuiet) => ("104","108","102","105"),
                     22 if matches!(case,MarkCase::ChannelF2Prior) => if side==PositionSide::Long {("104","114","102","110")} else {("94","95","73","80")},
-                    22 if matches!(case,MarkCase::Channel|MarkCase::ChannelEquality|MarkCase::ChannelGap|MarkCase::ChannelFunding) => if side==PositionSide::Long {("104","108","102","105")} else {("94","95","92","94")},
+                    22 if matches!(case,MarkCase::Channel|MarkCase::ChannelEquality|MarkCase::ChannelGap|MarkCase::ChannelFunding|MarkCase::Financial|MarkCase::FinancialLate|MarkCase::FinancialSmall) => if side==PositionSide::Long {("104","108","102","105")} else {("94","95","92","94")},
                     22 if side == PositionSide::Short => ("94","103","73","94"),
                     22 if matches!(case, MarkCase::QuietThenGap) => ("104","108","102","105"),
                     22 if matches!(case, MarkCase::F2ProfitOnly) => ("104","114","102","110"),
@@ -932,26 +939,37 @@ fn archive_mark_fixture(
         available_at_ms: snapshot,
         payload: json!({"open":"104","high":"105","low":"103","close":"104"}),
     });
-    let funding_records = (0..3).flat_map(|i| {
-        let enabled = matches!(
-            case,
-            MarkCase::Funding
-                | MarkCase::FundingLate
-                | MarkCase::FundingMissingMark
-                | MarkCase::FundingNegative
-                | MarkCase::FundingConflict
-                | MarkCase::FundingFutureRate
-                | MarkCase::FundingDelayed
-                | MarkCase::FundingMinute
-                | MarkCase::ChannelFunding
-        );
+    let funding_records = (0..4).flat_map(|i| {
+        let enabled = (i < 3
+            && matches!(
+                case,
+                MarkCase::Funding
+                    | MarkCase::FundingLate
+                    | MarkCase::FundingMissingMark
+                    | MarkCase::FundingNegative
+                    | MarkCase::FundingConflict
+                    | MarkCase::FundingFutureRate
+                    | MarkCase::FundingDelayed
+                    | MarkCase::FundingMinute
+                    | MarkCase::ChannelFunding
+            ))
+            || (i == 1
+                && matches!(
+                    case,
+                    MarkCase::Financial | MarkCase::FinancialLate | MarkCase::FinancialSmall
+                ));
+        let enabled = enabled || (matches!(case, MarkCase::FinancialQuiet) && matches!(i, 1 | 3));
         let at = ASIGNAL
             + i * if matches!(case, MarkCase::FundingDelayed) {
                 HOUR / 2
             } else {
                 HOUR
             };
-        let rate = if matches!(case, MarkCase::FundingNegative) {
+        let rate = if matches!(case, MarkCase::Financial | MarkCase::FinancialLate) {
+            "0.4"
+        } else if matches!(case, MarkCase::FinancialSmall | MarkCase::FinancialQuiet) {
+            "0.0001"
+        } else if matches!(case, MarkCase::FundingNegative) {
             "-0.001"
         } else if matches!(case, MarkCase::FundingFutureRate) && i == 2 {
             "0.002"
@@ -966,7 +984,9 @@ fn archive_mark_fixture(
             kind: DatasetRecordKind::SettledFunding,
             start_ms: at,
             effective_at_ms: at,
-            available_at_ms: if matches!(case, MarkCase::FundingLate) && i == 1 {
+            available_at_ms: if matches!(case, MarkCase::FundingLate | MarkCase::FinancialLate)
+                && i == 1
+            {
                 snapshot + 1
             } else {
                 snapshot
@@ -2852,4 +2872,223 @@ fn holding_without_known_pre_timer_reference_does_not_use_later_close() {
     );
     assert!(a.cash.is_none());
     assert!(a.reference_source.is_none());
+}
+
+#[test]
+fn financial_limits_use_matured_funding_once_and_preempt_channel() {
+    use futures_lab::{
+        ScreenArchiveExitPriceModel, ScreenArchiveExitReason, ScreenArchiveExitScenario,
+        ScreenArchiveFinanceUnknown, ScreenArchiveFinancialLimitStatus, ScreenArchiveFinancialMode,
+        ScreenArchiveFinancialScenario, ScreenArchiveFundingClock,
+        create_screen_archive_financial_positions,
+    };
+    let (data, config, scenario) = archive_mark_fixture(PositionSide::Long, MarkCase::Financial);
+    let at = config.run_as_of_ms;
+    let mode = ScreenArchiveFinancialMode {
+        minute_clock: None,
+        funding_clock: ScreenArchiveFundingClock {
+            scenario_id: "historical".into(),
+            registered_at_ms: at,
+            rate_delay_ms: 100,
+        },
+        exit_scenario: ScreenArchiveExitScenario {
+            source_ref: "close-proxy".into(),
+            registered_at_ms: at,
+            price_model: ScreenArchiveExitPriceModel::ContractCloseReferenceProxy,
+        },
+        financial_scenario: ScreenArchiveFinancialScenario {
+            source_ref: "limits".into(),
+            registered_at_ms: at,
+            week_anchor_ms: ABASE,
+        },
+    };
+    let (cost, spec, terms) = archive_position_inputs_with_interval(120);
+    let mut session =
+        create_screen_archive_financial_positions(&data, config, scenario, account("100"), mode)
+            .unwrap();
+    assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+    let open = session.resolve(ASIGNAL + 400).unwrap();
+    let a = observe_archive_mark(&mut session, ASIGNAL, &terms);
+    let f = a.financial.unwrap();
+    assert_eq!(
+        f.f1.unknown,
+        Some(ScreenArchiveFinanceUnknown::FundingPending)
+    );
+    assert!(f.f1.valuation.is_none());
+    assert!(f.f1.action.is_none());
+    let b = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms);
+    let f = b.financial.unwrap();
+    let v = f.f1.valuation.as_ref().unwrap();
+    let expected = &b.funding[0].f1.conditional_cash_range.as_ref().unwrap();
+    assert_eq!(v.funding.minimum, expected.minimum);
+    assert_eq!(v.funding.maximum, expected.maximum);
+    assert_eq!(
+        v.opening_fee,
+        open.sizing.selected.as_ref().unwrap().open_fee
+    );
+    assert_eq!(
+        v.equity.minimum,
+        d("100") + v.gross_pnl - v.opening_fee - v.closing_fee + expected.minimum
+    );
+    assert_eq!(
+        f.f1.daily.status,
+        ScreenArchiveFinancialLimitStatus::AllOutcomesBreach
+    );
+    assert!(f.f1.daily.latched);
+    assert!(f.f1.unknown_valuation_seen);
+    assert_eq!(
+        f.f1.action.as_ref().unwrap().window.reason,
+        ScreenArchiveExitReason::Financial
+    );
+    assert!(b.exit.unwrap().f1.action.is_none());
+    assert!(b.position_unresolved);
+    let c = observe_archive_mark(&mut session, ASIGNAL + 2 * HOUR, &terms);
+    let f = c.financial.unwrap();
+    assert!(f.f1.action.is_none());
+    assert!(f.f1.daily.latched);
+    assert!(!f.confirmation_eligible);
+}
+
+#[test]
+fn unknown_funding_and_small_funding_do_not_invent_financial_exit_or_block_known_channel() {
+    use futures_lab::{
+        ScreenArchiveExitPriceModel, ScreenArchiveExitReason, ScreenArchiveExitScenario,
+        ScreenArchiveFinanceUnknown, ScreenArchiveFinancialLimitStatus, ScreenArchiveFinancialMode,
+        ScreenArchiveFinancialScenario, ScreenArchiveFundingClock,
+        create_screen_archive_financial_positions,
+    };
+    for case in [MarkCase::FinancialLate, MarkCase::FinancialSmall] {
+        let (data, config, scenario) = archive_mark_fixture(PositionSide::Long, case);
+        let at = config.run_as_of_ms;
+        let mode = ScreenArchiveFinancialMode {
+            minute_clock: None,
+            funding_clock: ScreenArchiveFundingClock {
+                scenario_id: "historical".into(),
+                registered_at_ms: at,
+                rate_delay_ms: 100,
+            },
+            exit_scenario: ScreenArchiveExitScenario {
+                source_ref: "close-proxy".into(),
+                registered_at_ms: at,
+                price_model: ScreenArchiveExitPriceModel::ContractCloseReferenceProxy,
+            },
+            financial_scenario: ScreenArchiveFinancialScenario {
+                source_ref: "limits".into(),
+                registered_at_ms: at,
+                week_anchor_ms: ABASE,
+            },
+        };
+        let (cost, spec, terms) = archive_position_inputs_with_interval(120);
+        let mut session = create_screen_archive_financial_positions(
+            &data,
+            config,
+            scenario,
+            account("100"),
+            mode,
+        )
+        .unwrap();
+        assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+        session.resolve(ASIGNAL + 400).unwrap();
+        observe_archive_mark(&mut session, ASIGNAL, &terms);
+        let row = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms);
+        let f = row.financial.unwrap();
+        if matches!(case, MarkCase::FinancialLate) {
+            assert_eq!(
+                f.f1.unknown,
+                Some(ScreenArchiveFinanceUnknown::FundingUnresolved)
+            );
+            assert!(f.f1.valuation.is_none());
+            assert!(f.f1.funding_accumulated.is_none());
+        } else {
+            assert!(f.f1.valuation.is_some());
+            assert_eq!(f.f1.daily.status, ScreenArchiveFinancialLimitStatus::Below);
+        }
+        assert!(f.f1.action.is_none());
+        assert_eq!(
+            row.exit.unwrap().f1.action.unwrap().window.reason,
+            ScreenArchiveExitReason::Channel
+        );
+    }
+}
+
+#[test]
+fn sampled_finance_accumulates_settlements_once_and_does_not_reset_day_after_gap() {
+    use futures_lab::{
+        ScreenArchiveExitPriceModel, ScreenArchiveExitScenario, ScreenArchiveFinanceUnknown,
+        ScreenArchiveFinancialLimitStatus, ScreenArchiveFinancialMode,
+        ScreenArchiveFinancialScenario, ScreenArchiveFundingClock,
+        create_screen_archive_financial_positions,
+    };
+    let (data, config, scenario) =
+        archive_mark_fixture(PositionSide::Long, MarkCase::FinancialQuiet);
+    let at = config.run_as_of_ms;
+    let mode = ScreenArchiveFinancialMode {
+        minute_clock: None,
+        funding_clock: ScreenArchiveFundingClock {
+            scenario_id: "historical".into(),
+            registered_at_ms: at,
+            rate_delay_ms: 100,
+        },
+        exit_scenario: ScreenArchiveExitScenario {
+            source_ref: "close-proxy".into(),
+            registered_at_ms: at,
+            price_model: ScreenArchiveExitPriceModel::ContractCloseReferenceProxy,
+        },
+        financial_scenario: ScreenArchiveFinancialScenario {
+            source_ref: "limits".into(),
+            registered_at_ms: at,
+            week_anchor_ms: ABASE,
+        },
+    };
+    let (cost, spec, terms) = archive_position_inputs_with_interval(120);
+    assert!(
+        create_screen_archive_financial_positions(
+            &data,
+            config.clone(),
+            scenario.clone(),
+            account("100"),
+            ScreenArchiveFinancialMode {
+                financial_scenario: ScreenArchiveFinancialScenario {
+                    week_anchor_ms: ABASE + HOUR,
+                    ..mode.financial_scenario.clone()
+                },
+                ..mode.clone()
+            }
+        )
+        .is_err()
+    );
+    let mut session =
+        create_screen_archive_financial_positions(&data, config, scenario, account("100"), mode)
+            .unwrap();
+    assert!(position_warmup(&mut session, &cost, Some(&spec), &terms).pending);
+    session.resolve(ASIGNAL + 400).unwrap();
+    observe_archive_mark(&mut session, ASIGNAL, &terms);
+    let first = observe_archive_mark(&mut session, ASIGNAL + HOUR, &terms);
+    let f = first.financial.unwrap();
+    let first_cash = f.f1.funding_accumulated.unwrap();
+    let peak = f.f1.sampled_peak;
+    assert!(f.f1.valuation.is_some());
+    let midnight = observe_archive_mark(&mut session, ASIGNAL + 2 * HOUR, &terms);
+    let f = midnight.financial.unwrap();
+    assert_eq!(f.day_start_ms, ABASE + 24 * HOUR);
+    assert_eq!(
+        f.f1.unknown,
+        Some(ScreenArchiveFinanceUnknown::FundingPending)
+    );
+    assert!(f.f1.daily.baseline.is_none());
+    assert_eq!(f.f1.sampled_peak, peak);
+    let next = observe_archive_mark(&mut session, ASIGNAL + 3 * HOUR, &terms);
+    let cash = next.funding[0].f1.conditional_cash_range.as_ref().unwrap();
+    let f = next.financial.unwrap();
+    let cumulative = f.f1.funding_accumulated.unwrap();
+    assert_eq!(cumulative.minimum, first_cash.minimum + cash.minimum);
+    assert_eq!(cumulative.maximum, first_cash.maximum + cash.maximum);
+    assert!(f.f1.valuation.is_some());
+    assert!(f.f1.daily.baseline.is_none());
+    assert_eq!(
+        f.f1.daily.status,
+        ScreenArchiveFinancialLimitStatus::Unknown
+    );
+    assert!(f.f1.sampled_peak.maximum >= peak.maximum);
+    assert!(f.f1.unknown_valuation_seen);
 }

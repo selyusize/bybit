@@ -1123,3 +1123,25 @@ pub fn create_screen_archive_exit_positions(
         failed: false,
     })
 }
+
+pub fn create_screen_archive_financial_positions(
+    dataset: &crate::VerifiedDataset,
+    request: crate::ScreenArchiveRequest,
+    scenario: crate::ScreenEntryScenario,
+    account: crate::ScreenArchiveAccountScenario,
+    mode: crate::ScreenArchiveFinancialMode,
+) -> Result<ScreenArchivePositionSession<'_>, Error> {
+    Ok(ScreenArchivePositionSession {
+        state: crate::simulation::entity::screen::ArchivePositionState::new(
+            dataset,
+            request,
+            scenario,
+            account,
+            mode.minute_clock,
+            Some(mode.funding_clock),
+            Some(mode.exit_scenario),
+        )?
+        .with_financial_scenario(mode.financial_scenario)?,
+        failed: false,
+    })
+}

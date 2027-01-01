@@ -35,6 +35,7 @@ pub enum ScreenArchiveExitReason {
     MarkPath,
     Holding,
     Channel,
+    Financial,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -57,6 +58,7 @@ pub enum ScreenArchiveExitStatus {
 #[serde(rename_all = "snake_case")]
 pub enum ScreenArchiveExitUnpriced {
     TimerPriceUnknown,
+    FinancialReferenceUnknown,
     ScenarioUnpriced,
     ProxyPriceInvalid,
     OutsideFrozenPriceOrLimit,
@@ -186,10 +188,13 @@ fn action(
         execution_proxy: "no_execution_price_proof",
     };
     let Some(known) = reference else {
-        if reason != ScreenArchiveExitReason::Holding {
-            return Err(Error::InvalidScreen);
-        }
-        result.unpriced = Some(ScreenArchiveExitUnpriced::TimerPriceUnknown);
+        result.unpriced = Some(match reason {
+            ScreenArchiveExitReason::Holding => ScreenArchiveExitUnpriced::TimerPriceUnknown,
+            ScreenArchiveExitReason::Financial => {
+                ScreenArchiveExitUnpriced::FinancialReferenceUnknown
+            }
+            _ => return Err(Error::InvalidScreen),
+        });
         return Ok(result);
     };
     if known.source.record.effective_at_ms > decision
@@ -251,7 +256,7 @@ fn action(
         ScreenArchiveExitReason::Holding => {
             "known_pre_timer_contract_close_constant_through_registered_delay_not_quote_or_fill"
         }
-        ScreenArchiveExitReason::Channel => {
+        ScreenArchiveExitReason::Channel | ScreenArchiveExitReason::Financial => {
             "known_contract_close_constant_through_registered_delay_not_quote_or_fill"
         }
         _ => return Err(Error::InvalidScreen),
@@ -290,6 +295,45 @@ fn variant(
         first_trigger: None,
         action: None,
     }
+}
+
+pub(super) fn holding_due(
+    open: &ScreenArchivePositionResolution,
+    as_of: u64,
+) -> Result<bool, Error> {
+    Ok(open
+        .position
+        .as_ref()
+        .ok_or(Error::InvalidScreen)?
+        .first_fill_effective_ms
+        .checked_add(HOLD_MS)
+        .ok_or(Error::Arithmetic)?
+        <= as_of)
+}
+
+pub(super) fn financial_action(
+    open: &ScreenArchivePositionResolution,
+    row: &ScreenArchiveReport,
+    scenario: &ScreenArchiveExitScenario,
+) -> Result<ScreenArchiveExitAction, Error> {
+    let p = open.position.as_ref().ok_or(Error::InvalidScreen)?;
+    let reference = match (&row.row.contract, &row.contract_source) {
+        (Some(bar), Some(source)) => Some(Reference {
+            price: bar.close,
+            source: source.clone(),
+        }),
+        (None, None) => None,
+        _ => return Err(Error::InvalidScreen),
+    };
+    action(
+        open,
+        p,
+        scenario,
+        ScreenArchiveExitReason::Financial,
+        row.row.decision_at_ms,
+        reference,
+        row.row.latency,
+    )
 }
 
 pub(super) fn evaluate(
@@ -371,7 +415,7 @@ pub(super) fn evaluate(
         f2,
         liquidation_unknown: true,
         conditional_on_survival: true,
-        ordering_assumption: "earlier_conditional_mark_path_then_due_holding_then_channel_survival_through_unobserved_path_no_actual_execution_or_liquidation_order_proof",
+        ordering_assumption: "earlier_conditional_mark_path_then_earlier_due_holding_then_financial_before_channel_at_same_decision_survival_through_unobserved_path_no_actual_execution_or_liquidation_order_proof",
         funding_included: false,
         execution_verified: false,
         risk_path_verified: false,
