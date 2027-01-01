@@ -774,3 +774,10 @@ pub fn open_limits(
         requires_sync: true,
     })
 }
+
+pub fn assess_screen_bar(
+    input: crate::ScreenBarRequest<'_>,
+) -> Result<crate::ScreenBarReport, Error> {
+    use crate::simulation::command::assess_screen_bar::{Command, Handler};
+    Handler.handle(Command { input })
+}

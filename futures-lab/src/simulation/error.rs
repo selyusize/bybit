@@ -136,4 +136,6 @@ pub enum Error {
     InvalidPositionGate,
     #[error("Превышен допустимый размер журнала лимитов")]
     LimitsCapacity,
+    #[error("Некорректные данные сценария исторического скрининга")]
+    InvalidScreen,
 }
