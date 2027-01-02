@@ -1062,6 +1062,24 @@ impl FoldOpeningSession<'_> {
         result
     }
 
+    pub fn resolve_reduction(
+        &mut self,
+        as_of_ms: u64,
+    ) -> Result<crate::FoldReductionResolution, Error> {
+        use crate::simulation::command::resolve_fold_reduction::{Command, Handler};
+        if self.failed {
+            return Err(Error::InvalidScreen);
+        }
+        let result = Handler.handle(Command {
+            state: &mut self.state,
+            as_of_ms,
+        });
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
     pub fn resolve(&mut self, as_of_ms: u64) -> Result<crate::FoldOpeningResolution, Error> {
         use crate::simulation::command::resolve_fold_opening::{Command, Handler};
         if self.failed {

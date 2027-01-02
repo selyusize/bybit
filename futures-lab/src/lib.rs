@@ -200,3 +200,8 @@ pub use simulation::entity::screen::{
     FoldReductionIntent, FoldReductionReport, FoldReductionScenario, FoldReductionStatus,
     FoldReductionUnknown, FoldReductionVariant,
 };
+
+pub use simulation::entity::screen::{
+    FoldReductionFill, FoldReductionOutcome, FoldReductionPricingScenario, FoldReductionReference,
+    FoldReductionResolution, FoldReductionResolutionUnknown,
+};

@@ -164,6 +164,13 @@ impl<'a> FoldOpeningState<'a> {
     }
 
     pub(crate) fn observe(&mut self, start_ms: u64) -> Result<FoldOpeningObservation, Error> {
+        if self
+            .reduction
+            .as_ref()
+            .is_some_and(FoldReductionState::requires_resolution)
+        {
+            return Err(Error::InvalidScreen);
+        }
         let exposure = match self.phase {
             OpeningState::Flat => TrendExposure::Flat,
             OpeningState::Pending(_) => return Err(Error::InvalidScreen),
@@ -215,6 +222,25 @@ impl<'a> FoldOpeningState<'a> {
             phase: self.phase(),
             confirmation_eligible: false,
         })
+    }
+
+    pub(crate) fn resolve_reduction(
+        &mut self,
+        as_of_ms: u64,
+    ) -> Result<super::FoldReductionResolution, Error> {
+        let window = self.fold.window();
+        if as_of_ms >= window.end_exclusive_ms
+            || as_of_ms > self.market.header().current.request.run_as_of_ms
+        {
+            return Err(Error::InvalidValidationTiming);
+        }
+        let OpeningState::Open(open) = &self.phase else {
+            return Err(Error::InvalidScreen);
+        };
+        self.reduction
+            .as_mut()
+            .ok_or(Error::InvalidScreen)?
+            .resolve(open, as_of_ms, window.max_close_latency_ms)
     }
 
     pub(crate) fn resolve(&mut self, as_of_ms: u64) -> Result<FoldOpeningResolution, Error> {

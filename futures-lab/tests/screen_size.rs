@@ -3315,13 +3315,14 @@ fn fold_fixture_for(
     futures_lab::ScreenArchiveRequest,
     futures_lab::FoldOpeningScenario,
 ) {
-    fold_fixture_with_mark(partition, None, None)
+    fold_fixture_with_mark(partition, None, None, None)
 }
 
 fn fold_fixture_with_mark(
     partition: futures_lab::DatasetPartition,
     mark_22: Option<(&str, &str, &str, &str)>,
     omit_mark_hour: Option<u64>,
+    omit_contract_hour: Option<u64>,
 ) -> (
     futures_lab::SelectionFold,
     futures_lab::VerifiedDataset,
@@ -3347,7 +3348,7 @@ fn fold_fixture_with_mark(
             _ => ("101", "99", "100"),
         };
         for mark in [false, true] {
-            if mark && omit_mark_hour == Some(i) {
+            if (mark && omit_mark_hour == Some(i)) || (!mark && omit_contract_hour == Some(i)) {
                 continue;
             }
             let payload = if mark {
@@ -3638,6 +3639,7 @@ fn fold_reduction_selects_registered_path_only_after_complete_bar() {
         DatasetPartition::Validation1,
         Some(("108", "130", "95", "108")),
         None,
+        None,
     );
     let start = fold.window().start_ms;
     let signal = start + 21 * HOUR;
@@ -3663,6 +3665,7 @@ fn fold_reduction_selects_registered_path_only_after_complete_bar() {
             registered_at_ms: request.run_as_of_ms,
             variant,
             path,
+            pricing: None,
         });
         let mut session =
             create_selection_opening(&fold, &data, None, request.clone(), scenario.clone())
@@ -3720,6 +3723,7 @@ fn fold_reduction_does_not_invent_trigger_or_accept_late_registration() {
         registered_at_ms: request.run_as_of_ms + 1,
         variant: FoldReductionVariant::F1,
         path: ScreenPathOrder::LowThenHigh,
+        pricing: None,
     });
     assert!(
         create_selection_opening(&fold, &data, None, request.clone(), scenario.clone()).is_err()
@@ -3742,7 +3746,7 @@ fn fold_reduction_missing_mark_remains_unknown_and_cannot_reopen() {
         FoldReductionVariant, ScreenPathOrder, create_selection_opening,
     };
     let (fold, data, request, mut scenario) =
-        fold_fixture_with_mark(DatasetPartition::Validation1, None, Some(22));
+        fold_fixture_with_mark(DatasetPartition::Validation1, None, Some(22), None);
     let start = fold.window().start_ms;
     let signal = start + 21 * HOUR;
     scenario.reduction = Some(FoldReductionScenario {
@@ -3750,6 +3754,7 @@ fn fold_reduction_missing_mark_remains_unknown_and_cannot_reopen() {
         registered_at_ms: request.run_as_of_ms,
         variant: FoldReductionVariant::F1,
         path: ScreenPathOrder::LowThenHigh,
+        pricing: None,
     });
     let mut session = create_selection_opening(&fold, &data, None, request, scenario).unwrap();
     fold_opening_warmup(&mut session, start);
@@ -3775,4 +3780,251 @@ fn fold_reduction_missing_mark_remains_unknown_and_cannot_reopen() {
     assert_eq!(report.unknown_bar_count, 2);
     assert!(!report.execution_verified);
     assert_eq!(session.position().unwrap().quantity, d("0.05"));
+}
+
+fn fold_priced_reduction(scenario: &mut futures_lab::FoldOpeningScenario, cutoff: u64) {
+    use futures_lab::{
+        FoldReductionPricingScenario, FoldReductionScenario, FoldReductionVariant,
+        ScreenArchiveExitPriceModel, ScreenPathOrder,
+    };
+    scenario.reduction = Some(FoldReductionScenario {
+        source_ref: "fixture:reduction".into(),
+        registered_at_ms: cutoff,
+        variant: FoldReductionVariant::F1,
+        path: ScreenPathOrder::LowThenHigh,
+        pricing: Some(FoldReductionPricingScenario {
+            source_ref: "fixture:reduction-price".into(),
+            registered_at_ms: cutoff,
+            price_model: ScreenArchiveExitPriceModel::ContractCloseReferenceProxy,
+        }),
+    });
+}
+
+#[test]
+fn fold_reduction_prices_frozen_reference_only_at_registered_action_time() {
+    use futures_lab::{
+        DatasetPartition, FoldOpeningPhase, FoldReductionOutcome, create_selection_opening,
+    };
+    let (fold, data, request, mut scenario) = fold_fixture_with_mark(
+        DatasetPartition::Validation1,
+        Some(("108", "130", "95", "108")),
+        None,
+        None,
+    );
+    let start = fold.window().start_ms;
+    let signal = start + 21 * HOUR;
+    let decision = signal + 2 * HOUR + 150;
+    fold_priced_reduction(&mut scenario, request.run_as_of_ms);
+    let mut session = create_selection_opening(&fold, &data, None, request, scenario).unwrap();
+    fold_opening_warmup(&mut session, start);
+    session.resolve(signal + 400).unwrap();
+    session.observe(signal).unwrap();
+    let mut report = session.observe(signal + HOUR).unwrap().reduction.unwrap();
+    report.intent.as_mut().unwrap().quantity = d("1");
+    let early = session.resolve_reduction(decision + 249).unwrap();
+    assert_eq!(early.outcome, FoldReductionOutcome::Pending);
+    assert!(early.fill.is_none());
+    let mut resolved = session.resolve_reduction(decision + 250).unwrap();
+    assert_eq!(resolved.outcome, FoldReductionOutcome::Conditional);
+    assert_eq!(resolved.reference.as_ref().unwrap().price, d("112"));
+    assert_eq!(
+        resolved.reference.as_ref().unwrap().source.record.start_ms,
+        signal + HOUR
+    );
+    assert_eq!(
+        resolved
+            .reference
+            .as_ref()
+            .unwrap()
+            .source
+            .modeled_available_at_ms,
+        signal + 2 * HOUR + 100
+    );
+    let fill = resolved.fill.as_mut().unwrap();
+    assert_eq!(fill.quantity, d("0.05"));
+    assert_eq!(fill.modeled_effective_ms, decision + 250);
+    assert_eq!(fill.model_available_ms, decision + 250);
+    assert_eq!(fill.cash.proxy_exit_price, d("111.94"));
+    assert_eq!(fill.cash.gross_pnl, d("0.394"));
+    assert_eq!(fill.cash.closing_fee, d("0.00307835"));
+    assert_eq!(fill.conditional_remaining_quantity, d("0"));
+    assert!(!resolved.reconciled);
+    assert!(!resolved.execution_verified);
+    assert!(!resolved.funding_included);
+    fill.quantity = d("999");
+    let next = session.observe(signal + 2 * HOUR).unwrap();
+    assert_eq!(next.phase, FoldOpeningPhase::ReductionUnresolved);
+    assert!(next.sizing.is_none());
+    assert_eq!(
+        next.reduction
+            .unwrap()
+            .resolution
+            .unwrap()
+            .fill
+            .unwrap()
+            .quantity,
+        d("0.05")
+    );
+    assert_eq!(session.position().unwrap().quantity, d("0.05"));
+    assert!(session.resolve_reduction(decision + 251).is_err());
+}
+
+#[test]
+fn fold_reduction_missing_contract_has_no_mark_price_fallback() {
+    use futures_lab::{
+        DatasetPartition, FoldReductionOutcome, FoldReductionResolutionUnknown,
+        create_selection_opening,
+    };
+    let (fold, data, request, mut scenario) = fold_fixture_with_mark(
+        DatasetPartition::Validation1,
+        Some(("108", "130", "95", "108")),
+        None,
+        Some(22),
+    );
+    let start = fold.window().start_ms;
+    let signal = start + 21 * HOUR;
+    fold_priced_reduction(&mut scenario, request.run_as_of_ms);
+    let mut session = create_selection_opening(&fold, &data, None, request, scenario).unwrap();
+    fold_opening_warmup(&mut session, start);
+    session.resolve(signal + 400).unwrap();
+    session.observe(signal).unwrap();
+    session.observe(signal + HOUR).unwrap();
+    let resolved = session.resolve_reduction(signal + 2 * HOUR + 400).unwrap();
+    assert_eq!(resolved.outcome, FoldReductionOutcome::Unknown);
+    assert_eq!(
+        resolved.unknown,
+        Some(FoldReductionResolutionUnknown::ContractReferenceUnavailable)
+    );
+    assert!(resolved.reference.is_none());
+    assert!(resolved.fill.is_none());
+    assert_eq!(session.position().unwrap().quantity, d("0.05"));
+}
+
+#[test]
+fn fold_reduction_priced_resolution_cannot_skip_or_expire_into_fill() {
+    use futures_lab::{
+        DatasetPartition, FoldReductionOutcome, FoldReductionResolutionUnknown,
+        create_selection_opening,
+    };
+    let (fold, data, request, mut scenario) = fold_fixture_with_mark(
+        DatasetPartition::Validation1,
+        Some(("108", "130", "95", "108")),
+        None,
+        None,
+    );
+    let start = fold.window().start_ms;
+    let signal = start + 21 * HOUR;
+    let decision = signal + 2 * HOUR + 150;
+    fold_priced_reduction(&mut scenario, request.run_as_of_ms);
+    for advance in [false, true] {
+        let mut session =
+            create_selection_opening(&fold, &data, None, request.clone(), scenario.clone())
+                .unwrap();
+        fold_opening_warmup(&mut session, start);
+        session.resolve(signal + 400).unwrap();
+        session.observe(signal).unwrap();
+        session.observe(signal + HOUR).unwrap();
+        if advance {
+            assert!(session.observe(signal + 2 * HOUR).is_err());
+            assert!(session.resolve_reduction(decision + 250).is_err());
+        } else {
+            let expired = session.resolve_reduction(decision + 2001).unwrap();
+            assert_eq!(expired.outcome, FoldReductionOutcome::Unknown);
+            assert_eq!(
+                expired.unknown,
+                Some(FoldReductionResolutionUnknown::Expired)
+            );
+            assert!(expired.fill.is_none());
+        }
+        assert_eq!(session.position().unwrap().quantity, d("0.05"));
+    }
+}
+
+#[test]
+fn fold_reduction_rejects_bad_price_registration_and_out_of_bound_proxy() {
+    use futures_lab::{
+        DatasetPartition, FoldReductionOutcome, FoldReductionResolutionUnknown,
+        ScreenArchiveExitPriceModel, create_selection_opening,
+    };
+    let (fold, data, request, mut scenario) = fold_fixture_with_mark(
+        DatasetPartition::Validation1,
+        Some(("108", "130", "95", "108")),
+        None,
+        None,
+    );
+    let start = fold.window().start_ms;
+    let signal = start + 21 * HOUR;
+    fold_priced_reduction(&mut scenario, request.run_as_of_ms);
+    let price = scenario
+        .reduction
+        .as_mut()
+        .unwrap()
+        .pricing
+        .as_mut()
+        .unwrap();
+    price.registered_at_ms = request.run_as_of_ms + 1;
+    assert!(
+        create_selection_opening(&fold, &data, None, request.clone(), scenario.clone()).is_err()
+    );
+    let price = scenario
+        .reduction
+        .as_mut()
+        .unwrap()
+        .pricing
+        .as_mut()
+        .unwrap();
+    price.registered_at_ms = request.run_as_of_ms;
+    price.price_model = ScreenArchiveExitPriceModel::Unpriced;
+    assert!(
+        create_selection_opening(&fold, &data, None, request.clone(), scenario.clone()).is_err()
+    );
+    scenario
+        .reduction
+        .as_mut()
+        .unwrap()
+        .pricing
+        .as_mut()
+        .unwrap()
+        .price_model = ScreenArchiveExitPriceModel::ContractCloseReferenceProxy;
+    scenario.spec.as_mut().unwrap().value.max_price = d("110");
+    let mut session = create_selection_opening(&fold, &data, None, request, scenario).unwrap();
+    fold_opening_warmup(&mut session, start);
+    session.resolve(signal + 400).unwrap();
+    session.observe(signal).unwrap();
+    session.observe(signal + HOUR).unwrap();
+    let result = session.resolve_reduction(signal + 2 * HOUR + 400).unwrap();
+    assert_eq!(result.outcome, FoldReductionOutcome::Unknown);
+    assert_eq!(
+        result.unknown,
+        Some(FoldReductionResolutionUnknown::OutsideFrozenPriceOrLimit)
+    );
+    assert!(result.fill.is_none());
+    assert_eq!(session.position().unwrap().quantity, d("0.05"));
+}
+
+#[test]
+fn fold_reduction_resolution_rejects_backdated_or_boundary_availability() {
+    use futures_lab::{DatasetPartition, create_selection_opening};
+    let (fold, data, request, mut scenario) = fold_fixture_with_mark(
+        DatasetPartition::Validation1,
+        Some(("108", "130", "95", "108")),
+        None,
+        None,
+    );
+    let start = fold.window().start_ms;
+    let signal = start + 21 * HOUR;
+    let decision = signal + 2 * HOUR + 150;
+    fold_priced_reduction(&mut scenario, request.run_as_of_ms);
+    for invalid in [decision + 1, fold.window().end_exclusive_ms] {
+        let mut session =
+            create_selection_opening(&fold, &data, None, request.clone(), scenario.clone())
+                .unwrap();
+        fold_opening_warmup(&mut session, start);
+        session.resolve(signal + 400).unwrap();
+        session.observe(signal).unwrap();
+        session.observe(signal + HOUR).unwrap();
+        session.resolve_reduction(decision + 100).unwrap();
+        assert!(session.resolve_reduction(invalid).is_err());
+        assert_eq!(session.position().unwrap().quantity, d("0.05"));
+    }
 }

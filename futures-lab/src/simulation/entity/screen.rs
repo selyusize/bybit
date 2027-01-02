@@ -110,3 +110,10 @@ pub use reduction::{
     FoldReductionIntent, FoldReductionReport, FoldReductionScenario, FoldReductionStatus,
     FoldReductionUnknown, FoldReductionVariant,
 };
+
+mod reduction_price;
+
+pub use reduction_price::{
+    FoldReductionFill, FoldReductionOutcome, FoldReductionPricingScenario, FoldReductionReference,
+    FoldReductionResolution, FoldReductionResolutionUnknown,
+};

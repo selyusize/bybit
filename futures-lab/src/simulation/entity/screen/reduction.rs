@@ -1,7 +1,9 @@
 use super::{
     FoldCandidateObservation, FoldOpeningResolution, ScreenArchiveRequest, ScreenArchiveSource,
     ScreenArchiveUnknown, ScreenBarRequest, ScreenLatency, ScreenLiquidation, ScreenPathOrder,
-    ScreenStatus, ScreenTrigger, mark, screen,
+    ScreenStatus, ScreenTrigger, mark,
+    reduction_price::{FoldReductionPricingScenario, FoldReductionResolution, ReductionPriceState},
+    screen,
 };
 use crate::{
     Error,
@@ -28,6 +30,8 @@ pub struct FoldReductionScenario {
     pub registered_at_ms: u64,
     pub variant: FoldReductionVariant,
     pub path: ScreenPathOrder,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<FoldReductionPricingScenario>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -72,6 +76,8 @@ pub struct FoldReductionReport {
     pub unknown: Option<FoldReductionUnknown>,
     pub unknown_bar_count: u64,
     pub intent: Option<FoldReductionIntent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<FoldReductionResolution>,
     pub conditional_on_survival: bool,
     pub assumption: &'static str,
     pub risk_path_verified: bool,
@@ -83,6 +89,7 @@ pub(super) struct FoldReductionState {
     scenario: FoldReductionScenario,
     intent: Option<FoldReductionIntent>,
     unknown_bar_count: u64,
+    pricing: Option<ReductionPriceState>,
 }
 
 impl FoldReductionState {
@@ -93,15 +100,42 @@ impl FoldReductionState {
         {
             return Err(Error::InvalidScreen);
         }
+        let pricing = scenario
+            .pricing
+            .clone()
+            .map(|s| ReductionPriceState::new(s, cutoff))
+            .transpose()?;
         Ok(Self {
             scenario,
             intent: None,
             unknown_bar_count: 0,
+            pricing,
         })
     }
 
     pub(super) fn pending(&self) -> bool {
         self.intent.is_some()
+    }
+
+    pub(super) fn requires_resolution(&self) -> bool {
+        self.pricing
+            .as_ref()
+            .is_some_and(ReductionPriceState::requires_resolution)
+    }
+
+    pub(super) fn resolve(
+        &mut self,
+        open: &FoldOpeningResolution,
+        as_of_ms: u64,
+        max_latency_ms: u64,
+    ) -> Result<FoldReductionResolution, Error> {
+        let intent = self.intent.as_ref().ok_or(Error::InvalidScreen)?;
+        self.pricing.as_mut().ok_or(Error::InvalidScreen)?.resolve(
+            open,
+            intent,
+            as_of_ms,
+            max_latency_ms,
+        )
     }
 
     fn unknown(&mut self, reason: FoldReductionUnknown) -> Result<FoldReductionReport, Error> {
@@ -124,6 +158,11 @@ impl FoldReductionState {
             unknown,
             unknown_bar_count: self.unknown_bar_count,
             intent: self.intent.clone(),
+            resolution: self
+                .pricing
+                .as_ref()
+                .and_then(ReductionPriceState::terminal)
+                .cloned(),
             conditional_on_survival: true,
             assumption: "chosen_mark_path_observed_at_hour_close_no_verified_survival_or_fill",
             risk_path_verified: false,
@@ -139,6 +178,15 @@ impl FoldReductionState {
         request: &ScreenArchiveRequest,
     ) -> Result<FoldReductionReport, Error> {
         if self.pending() {
+            if self.requires_resolution()
+                || self
+                    .pricing
+                    .as_ref()
+                    .and_then(ReductionPriceState::terminal)
+                    .is_some_and(|r| r.as_of_ms > row.planned_decision_at_ms)
+            {
+                return Err(Error::InvalidScreen);
+            }
             return Ok(self.report(FoldReductionStatus::PriorIntentUnresolved, None));
         }
         let mut position = open.position.clone().ok_or(Error::InvalidScreen)?;
@@ -216,7 +264,7 @@ impl FoldReductionState {
         {
             return self.unknown(FoldReductionUnknown::ActionTimeUnavailable);
         }
-        self.intent = Some(FoldReductionIntent {
+        let intent = FoldReductionIntent {
             signal_close_ms: position.signal_effective_ms,
             quantity: position.quantity,
             reduce_only: true,
@@ -225,7 +273,11 @@ impl FoldReductionState {
             observed_at_ms,
             earliest_model_action_ms,
             mark_source: archive.mark_source.clone().ok_or(Error::InvalidScreen)?,
-        });
+        };
+        if let Some(pricing) = &mut self.pricing {
+            pricing.freeze(&intent, archive)?;
+        }
+        self.intent = Some(intent);
         Ok(self.report(FoldReductionStatus::FirstIntent, None))
     }
 }

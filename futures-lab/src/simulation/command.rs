@@ -54,3 +54,5 @@ pub(crate) mod observe_fold_candidate;
 pub(crate) mod observe_fold_opening;
 
 pub(crate) mod resolve_fold_opening;
+
+pub(crate) mod resolve_fold_reduction;
