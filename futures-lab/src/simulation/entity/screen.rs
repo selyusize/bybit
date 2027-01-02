@@ -117,3 +117,9 @@ pub use reduction_price::{
     FoldReductionFill, FoldReductionOutcome, FoldReductionPricingScenario, FoldReductionReference,
     FoldReductionResolution, FoldReductionResolutionUnknown,
 };
+
+mod fold_funding;
+
+pub use fold_funding::{
+    FoldFundingBatch, FoldFundingExposure, FoldFundingSettlement, FoldUnexpectedFunding,
+};

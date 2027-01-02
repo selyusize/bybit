@@ -1,9 +1,11 @@
 use super::{
     FoldCandidateHeader, FoldCandidateObservation, ScreenArchiveAccountScenario,
-    ScreenArchiveRequest, ScreenCosts, ScreenEntryInput, ScreenEntryOutcome, ScreenEntryPriceModel,
-    ScreenEntryReport, ScreenEntryScenario, ScreenOpenPosition, ScreenSizingCandidate,
-    ScreenSizingDisposition, ScreenSizingReport, ScreenSizingRequest,
+    ScreenArchiveFundingClock, ScreenArchiveRequest, ScreenCosts, ScreenEntryInput,
+    ScreenEntryOutcome, ScreenEntryPriceModel, ScreenEntryReport, ScreenEntryScenario,
+    ScreenOpenPosition, ScreenSizingCandidate, ScreenSizingDisposition, ScreenSizingReport,
+    ScreenSizingRequest,
     entry::EntryResolution,
+    fold_funding::{FoldFundingBatch, FoldFundingState},
     position::{flat_capital, open_geometry},
     reduction::{FoldReductionReport, FoldReductionScenario, FoldReductionState},
     screen::receipt,
@@ -34,6 +36,8 @@ pub struct FoldOpeningScenario {
     pub costs: Option<ScreenCosts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reduction: Option<FoldReductionScenario>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding_clock: Option<ScreenArchiveFundingClock>,
     pub spec: Option<TermVersion<InstrumentSpec>>,
     pub fees: Vec<TermVersion<FeeRates>>,
     pub tiers: Vec<TermVersion<RiskSchedule>>,
@@ -56,6 +60,8 @@ pub struct FoldOpeningObservation {
     pub sizing: Option<ScreenSizingReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reduction: Option<FoldReductionReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub funding: Option<FoldFundingBatch>,
     pub phase: FoldOpeningPhase,
     pub confirmation_eligible: bool,
 }
@@ -84,6 +90,7 @@ pub(crate) struct FoldOpeningState<'a> {
     terms: TradingTerms,
     resolution: EntryResolution,
     reduction: Option<FoldReductionState>,
+    funding: Option<FoldFundingState>,
     phase: OpeningState,
 }
 
@@ -121,6 +128,12 @@ impl<'a> FoldOpeningState<'a> {
         }
         let mut market = FoldCandidateState::new(fold, current, previous, request)?;
         market.register_entry_scenario(scenario.entry.clone());
+        let funding = if let Some(clock) = scenario.funding_clock.clone() {
+            market.register_funding_clock(current, clock)?;
+            Some(FoldFundingState::new())
+        } else {
+            None
+        };
         Ok(Self {
             market,
             fold: SelectionFold::new(fold.window().partition)?,
@@ -128,6 +141,7 @@ impl<'a> FoldOpeningState<'a> {
             terms,
             resolution,
             reduction,
+            funding,
             phase: OpeningState::Flat,
         })
     }
@@ -214,11 +228,22 @@ impl<'a> FoldOpeningState<'a> {
             }
             _ => None,
         };
+        let funding = match (&self.phase, &mut self.funding, &row.archive) {
+            (OpeningState::Open(open), Some(funding), Some(_)) => Some(funding.observe(
+                self.market.archive(),
+                open,
+                reduction.as_ref(),
+                row.expected_end_ms,
+                row.planned_decision_at_ms,
+            )?),
+            _ => None,
+        };
         Ok(FoldOpeningObservation {
             model_version: "F1-fold-opening-observation-v1",
             candidate: row.isolated(),
             sizing,
             reduction,
+            funding,
             phase: self.phase(),
             confirmation_eligible: false,
         })

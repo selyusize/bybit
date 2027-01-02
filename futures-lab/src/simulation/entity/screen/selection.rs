@@ -1,6 +1,7 @@
 use super::{
-    ArchiveState, FoldWarmup, FoldWarmupRequest, ScreenArchiveHeader, ScreenArchiveInput,
-    ScreenArchiveReport, ScreenArchiveRequest, ScreenCosts, ScreenEntryScenario, warmup,
+    ArchiveState, FoldWarmup, FoldWarmupRequest, ScreenArchiveFundingClock, ScreenArchiveHeader,
+    ScreenArchiveInput, ScreenArchiveReport, ScreenArchiveRequest, ScreenCosts,
+    ScreenEntryScenario, warmup,
 };
 use crate::{
     Error,
@@ -116,6 +117,21 @@ impl<'a> FoldCandidateState<'a> {
         self.header.current.entry_scenario = Some(scenario);
         self.header.model_version = "F1-fold-opening-source-v1";
         self.header.all_eligible_hours_assume_flat = false;
+    }
+
+    pub(super) fn register_funding_clock(
+        &mut self,
+        current: &'a VerifiedDataset,
+        clock: ScreenArchiveFundingClock,
+    ) -> Result<(), Error> {
+        self.archive
+            .register_funding_clock(current, clock.clone())?;
+        self.header.current.funding_clock = Some(clock);
+        Ok(())
+    }
+
+    pub(super) fn archive(&self) -> &ArchiveState<'a> {
+        &self.archive
     }
 
     pub(super) fn archive_header(&self) -> &ScreenArchiveHeader {

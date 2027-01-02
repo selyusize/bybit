@@ -3329,6 +3329,29 @@ fn fold_fixture_with_mark(
     futures_lab::ScreenArchiveRequest,
     futures_lab::FoldOpeningScenario,
 ) {
+    fold_fixture_with_funding(
+        partition,
+        mark_22,
+        omit_mark_hour,
+        omit_contract_hour,
+        24,
+        &[],
+    )
+}
+
+fn fold_fixture_with_funding(
+    partition: futures_lab::DatasetPartition,
+    mark_22: Option<(&str, &str, &str, &str)>,
+    omit_mark_hour: Option<u64>,
+    omit_contract_hour: Option<u64>,
+    hours: u64,
+    funding: &[(u64, &str)],
+) -> (
+    futures_lab::SelectionFold,
+    futures_lab::VerifiedDataset,
+    futures_lab::ScreenArchiveRequest,
+    futures_lab::FoldOpeningScenario,
+) {
     use futures_lab::{
         DatasetClass, DatasetRecord, DatasetRecordKind, DatasetSpec, ScreenArchiveClock,
         ScreenArchiveRequest, SelectionFold, read_dataset, seal_dataset,
@@ -3340,7 +3363,7 @@ fn fold_fixture_with_mark(
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join(w.partition.path_name())).unwrap();
     let mut rows = Vec::new();
-    for i in 0..24 {
+    for i in 0..hours {
         let (h, l, close) = match i {
             20 => ("105", "100", "104"),
             21 => ("109", "104", "108"),
@@ -3381,6 +3404,20 @@ fn fold_fixture_with_mark(
                 payload,
             }));
         }
+    }
+    for (i, (hour, rate)) in funding.iter().enumerate() {
+        let at = start + hour * HOUR;
+        rows.push(Ok(DatasetRecord {
+            source_ref: format!("fixture:fold-settled-{hour}"),
+            source_sha256: "d".repeat(64),
+            sequence: 1000 + i as u64,
+            symbol: "ETHUSDT".into(),
+            kind: DatasetRecordKind::SettledFunding,
+            start_ms: at,
+            effective_at_ms: at,
+            available_at_ms: cutoff,
+            payload: serde_json::json!({"settled_rate":rate}),
+        }));
     }
     let pin = seal_dataset(
         dir.path(),
@@ -3431,6 +3468,7 @@ fn fold_fixture_with_mark(
         },
         costs: Some(cost),
         reduction: None,
+        funding_clock: None,
         spec: Some(instrument),
         fees: vec![fold_version(
             start,
@@ -4026,5 +4064,254 @@ fn fold_reduction_resolution_rejects_backdated_or_boundary_availability() {
         session.resolve_reduction(decision + 100).unwrap();
         assert!(session.resolve_reduction(invalid).is_err());
         assert_eq!(session.position().unwrap().quantity, d("0.05"));
+    }
+}
+
+#[test]
+fn fold_funding_uses_private_settlement_and_not_earlier_mark_trigger() {
+    use futures_lab::{
+        DatasetPartition, FoldFundingExposure, ScreenArchiveFundingClock, create_selection_opening,
+    };
+    let (fold, data, request, mut scenario) = fold_fixture_with_funding(
+        DatasetPartition::Validation1,
+        Some(("108", "130", "95", "108")),
+        None,
+        None,
+        26,
+        &[(22, "0.0001"), (23, "0.0001")],
+    );
+    let start = fold.window().start_ms;
+    let signal = start + 21 * HOUR;
+    scenario.intervals[0].value.anchor_ms = start + 6 * HOUR;
+    scenario.funding_clock = Some(ScreenArchiveFundingClock {
+        scenario_id: "fixture:fold-funding".into(),
+        registered_at_ms: request.run_as_of_ms,
+        rate_delay_ms: 120,
+    });
+    fold_priced_reduction(&mut scenario, request.run_as_of_ms);
+    let mut session = create_selection_opening(&fold, &data, None, request, scenario).unwrap();
+    assert!(session.source_header().current.funding_clock.is_some());
+    fold_opening_warmup(&mut session, start);
+    session.resolve(signal + 400).unwrap();
+    let early = session.observe(signal).unwrap().funding.unwrap();
+    assert_eq!(early.next_expected_settlement_ms, Some(start + 22 * HOUR));
+    assert!(early.settlements.is_empty());
+    let row = session.observe(signal + HOUR).unwrap();
+    let batch = row.funding.unwrap();
+    assert_eq!(batch.settlements.len(), 1);
+    let r = &batch.settlements[0];
+    assert_eq!(r.settlement_ms, start + 22 * HOUR);
+    assert_eq!(r.exposure, FoldFundingExposure::ConditionalFull);
+    assert_eq!(r.settled_rate, Some(d("0.0001")));
+    assert_eq!(r.mark_minimum, Some(d("95")));
+    assert_eq!(r.mark_maximum, Some(d("130")));
+    let range = r.conditional_cash_range.as_ref().unwrap();
+    assert_eq!(range.minimum, d("-0.00065"));
+    assert_eq!(range.maximum, d("-0.000475"));
+    assert!(!batch.money_applied);
+    session.resolve_reduction(signal + 2 * HOUR + 400).unwrap();
+    let next = session.observe(signal + 2 * HOUR).unwrap().funding.unwrap();
+    assert!(next.settlements.is_empty());
+    assert_eq!(next.unexpected.len(), 1);
+    assert_eq!(next.unexpected[0].settlement_ms, start + 23 * HOUR);
+    let later = session.observe(signal + 3 * HOUR).unwrap().funding.unwrap();
+    assert!(later.settlements.is_empty());
+    assert!(later.unexpected.is_empty());
+    assert_eq!(session.position().unwrap().quantity, d("0.05"));
+}
+
+#[test]
+fn fold_funding_boundary_at_model_fill_and_no_duplicate() {
+    use futures_lab::{
+        DatasetPartition, FoldFundingExposure, ScreenArchiveFundingClock, create_selection_opening,
+    };
+    let (fold, data, request, mut scenario) = fold_fixture_with_funding(
+        DatasetPartition::Validation1,
+        Some(("108", "130", "95", "108")),
+        None,
+        None,
+        26,
+        &[(23, "0.0001")],
+    );
+    let start = fold.window().start_ms;
+    let signal = start + 21 * HOUR;
+    scenario.intervals[0].value.anchor_ms = start + 7 * HOUR;
+    scenario.funding_clock = Some(ScreenArchiveFundingClock {
+        scenario_id: "fixture:fold-funding".into(),
+        registered_at_ms: request.run_as_of_ms,
+        rate_delay_ms: 120,
+    });
+    fold_priced_reduction(&mut scenario, request.run_as_of_ms);
+    let mut session = create_selection_opening(&fold, &data, None, request, scenario).unwrap();
+    fold_opening_warmup(&mut session, start);
+    session.resolve(signal + 400).unwrap();
+    session.observe(signal).unwrap();
+    assert!(
+        session
+            .observe(signal + HOUR)
+            .unwrap()
+            .funding
+            .unwrap()
+            .settlements
+            .is_empty()
+    );
+    session.resolve_reduction(signal + 2 * HOUR + 400).unwrap();
+    let batch = session.observe(signal + 2 * HOUR).unwrap().funding.unwrap();
+    assert_eq!(batch.settlements.len(), 1);
+    let r = &batch.settlements[0];
+    assert_eq!(r.exposure, FoldFundingExposure::BoundaryInclusionUnknown);
+    assert_eq!(
+        r.conditional_cash_range.as_ref().unwrap().minimum,
+        d("-0.00065")
+    );
+    assert_eq!(r.conditional_cash_range.as_ref().unwrap().maximum, d("0"));
+    assert_eq!(
+        r.conditional_close_effective_ms,
+        Some(signal + 2 * HOUR + 400)
+    );
+    assert!(
+        session
+            .observe(signal + 3 * HOUR)
+            .unwrap()
+            .funding
+            .unwrap()
+            .settlements
+            .is_empty()
+    );
+}
+
+#[test]
+fn fold_funding_missing_rate_or_mark_never_becomes_zero() {
+    use futures_lab::{
+        DatasetPartition, FoldFundingExposure, ScreenArchiveFundingClock, create_selection_opening,
+    };
+    for (missing_mark, funding) in [(None, vec![]), (Some(21), vec![(22, "0.0001")])] {
+        let (fold, data, request, mut scenario) = fold_fixture_with_funding(
+            DatasetPartition::Validation1,
+            Some(("108", "130", "95", "108")),
+            missing_mark,
+            None,
+            26,
+            &funding,
+        );
+        let start = fold.window().start_ms;
+        let signal = start + 21 * HOUR;
+        scenario.intervals[0].value.anchor_ms = start + 6 * HOUR;
+        scenario.funding_clock = Some(ScreenArchiveFundingClock {
+            scenario_id: "fixture:fold-funding".into(),
+            registered_at_ms: request.run_as_of_ms,
+            rate_delay_ms: 120,
+        });
+        fold_priced_reduction(&mut scenario, request.run_as_of_ms);
+        let mut session = create_selection_opening(&fold, &data, None, request, scenario).unwrap();
+        fold_opening_warmup(&mut session, start);
+        session.resolve(signal + 400).unwrap();
+        session.observe(signal).unwrap();
+        let batch = session.observe(signal + HOUR).unwrap().funding.unwrap();
+        let r = &batch.settlements[0];
+        assert_eq!(r.exposure, FoldFundingExposure::ConditionalFull);
+        assert!(r.conditional_cash_range.is_none());
+        if missing_mark.is_some() {
+            assert!(r.mark_minimum.is_none());
+        } else {
+            assert!(r.rate_unknown.is_some());
+        }
+    }
+}
+
+#[test]
+fn fold_funding_excludes_after_conditional_close_without_decoding_rate() {
+    use futures_lab::{
+        DatasetPartition, FoldFundingExposure, ScreenArchiveFundingClock, create_selection_opening,
+    };
+    let (fold, data, request, mut scenario) = fold_fixture_with_funding(
+        DatasetPartition::Validation1,
+        Some(("108", "130", "95", "108")),
+        None,
+        None,
+        26,
+        &[
+            (24, "invalid-unneeded-rate"),
+            (25, "invalid-unexpected-after-close"),
+        ],
+    );
+    let start = fold.window().start_ms;
+    let signal = start + 21 * HOUR;
+    scenario.funding_clock = Some(ScreenArchiveFundingClock {
+        scenario_id: "fixture:fold-funding".into(),
+        registered_at_ms: request.run_as_of_ms,
+        rate_delay_ms: 120,
+    });
+    fold_priced_reduction(&mut scenario, request.run_as_of_ms);
+    let mut session = create_selection_opening(&fold, &data, None, request, scenario).unwrap();
+    fold_opening_warmup(&mut session, start);
+    session.resolve(signal + 400).unwrap();
+    session.observe(signal).unwrap();
+    session.observe(signal + HOUR).unwrap();
+    session.resolve_reduction(signal + 2 * HOUR + 400).unwrap();
+    session.observe(signal + 2 * HOUR).unwrap();
+    let batch = session.observe(signal + 3 * HOUR).unwrap().funding.unwrap();
+    let r = &batch.settlements[0];
+    assert_eq!(r.settlement_ms, start + 24 * HOUR);
+    assert_eq!(r.exposure, FoldFundingExposure::AfterConditionalClose);
+    assert!(r.settled_rate.is_none());
+    assert!(r.mark_bars.is_empty());
+    assert!(r.conditional_cash_range.is_none());
+    assert!(batch.unexpected.is_empty());
+    assert!(
+        session
+            .observe(signal + 4 * HOUR)
+            .unwrap()
+            .funding
+            .unwrap()
+            .unexpected
+            .is_empty()
+    );
+}
+
+#[test]
+fn fold_funding_opening_boundary_and_unresolved_reduction_are_not_full_cash() {
+    use futures_lab::{
+        DatasetPartition, FoldFundingExposure, ScreenArchiveFundingClock, create_selection_opening,
+    };
+    for (hour, anchor, expected) in [
+        (21, 5, FoldFundingExposure::BoundaryInclusionUnknown),
+        (23, 7, FoldFundingExposure::ReductionUnresolved),
+    ] {
+        let (fold, data, request, mut scenario) = fold_fixture_with_funding(
+            DatasetPartition::Validation1,
+            Some(("108", "130", "95", "108")),
+            None,
+            None,
+            26,
+            &[(hour, "0.0001")],
+        );
+        let start = fold.window().start_ms;
+        let signal = start + 21 * HOUR;
+        scenario.intervals[0].value.anchor_ms = start + anchor * HOUR;
+        scenario.funding_clock = Some(ScreenArchiveFundingClock {
+            scenario_id: "fixture:fold-funding".into(),
+            registered_at_ms: request.run_as_of_ms,
+            rate_delay_ms: 120,
+        });
+        fold_priced_reduction(&mut scenario, request.run_as_of_ms);
+        scenario.reduction.as_mut().unwrap().pricing = None;
+        let mut session = create_selection_opening(&fold, &data, None, request, scenario).unwrap();
+        fold_opening_warmup(&mut session, start);
+        session.resolve(signal + 400).unwrap();
+        let mut observed = None;
+        for i in 21..=hour {
+            let batch = session.observe(start + i * HOUR).unwrap().funding.unwrap();
+            if let Some(r) = batch.settlements.into_iter().next() {
+                observed = Some(r);
+            }
+        }
+        let r = observed.unwrap();
+        assert_eq!(r.exposure, expected);
+        if hour == 21 {
+            assert_eq!(r.conditional_cash_range.unwrap().maximum, d("0"));
+        } else {
+            assert!(r.conditional_cash_range.is_none());
+        }
     }
 }

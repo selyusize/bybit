@@ -1,6 +1,8 @@
 use super::{
     ScreenArchivePositionResolution, ScreenArchiveSource, ScreenArchiveTriggerWindow,
-    ScreenArchiveUnknown, ScreenOpenPosition, archive::ArchiveState, mark::ArchiveMarkState,
+    ScreenArchiveUnknown, ScreenOpenPosition,
+    archive::{ArchiveState, RateProjection},
+    mark::ArchiveMarkState,
 };
 use crate::{
     Error,
@@ -12,7 +14,7 @@ use crate::{
 use rust_decimal::Decimal;
 use serde::Serialize;
 
-const WINDOW_MS: u64 = 5_000;
+pub(super) const WINDOW_MS: u64 = 5_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -126,22 +128,15 @@ fn variant(
     })
 }
 
-fn price_range(
-    variant: &mut ScreenArchiveFundingVariant,
+pub(super) fn cash_range(
     position: &ScreenOpenPosition,
     rate: Option<Decimal>,
     minimum: Option<Decimal>,
     maximum: Option<Decimal>,
-) -> Result<(), Error> {
-    if !matches!(
-        variant.exposure,
-        ScreenArchiveFundingExposure::ConditionalFull
-            | ScreenArchiveFundingExposure::BoundaryInclusionUnknown
-    ) {
-        return Ok(());
-    }
+    include_zero: bool,
+) -> Result<Option<ScreenArchiveFundingCashRange>, Error> {
     let (Some(rate), Some(low), Some(high)) = (rate, minimum, maximum) else {
-        return Ok(());
+        return Ok(None);
     };
     let signed = match position.side {
         PositionSide::Long => -rate,
@@ -151,15 +146,135 @@ fn price_range(
     let b = multiply(multiply(position.quantity, high)?, signed)?;
     let mut min = a.min(b);
     let mut max = a.max(b);
-    if variant.exposure == ScreenArchiveFundingExposure::BoundaryInclusionUnknown {
+    if include_zero {
         min = min.min(Decimal::ZERO);
         max = max.max(Decimal::ZERO);
     }
-    variant.conditional_cash_range = Some(ScreenArchiveFundingCashRange {
+    Ok(Some(ScreenArchiveFundingCashRange {
         minimum: min,
         maximum: max,
-    });
+    }))
+}
+
+fn price_range(
+    variant: &mut ScreenArchiveFundingVariant,
+    position: &ScreenOpenPosition,
+    rate: Option<Decimal>,
+    minimum: Option<Decimal>,
+    maximum: Option<Decimal>,
+) -> Result<(), Error> {
+    if matches!(
+        variant.exposure,
+        ScreenArchiveFundingExposure::ConditionalFull
+            | ScreenArchiveFundingExposure::BoundaryInclusionUnknown
+    ) {
+        variant.conditional_cash_range = cash_range(
+            position,
+            rate,
+            minimum,
+            maximum,
+            variant.exposure == ScreenArchiveFundingExposure::BoundaryInclusionUnknown,
+        )?;
+    }
     Ok(())
+}
+
+pub(super) struct FundingWindow {
+    pub(super) from: u64,
+    pub(super) through: u64,
+    start: u64,
+    end: u64,
+    interval: CandleInterval,
+}
+
+pub(super) struct FundingEvidence {
+    pub(super) rate: RateProjection,
+    pub(super) bars: Vec<ScreenArchiveFundingMarkBar>,
+    pub(super) minimum: Option<Decimal>,
+    pub(super) maximum: Option<Decimal>,
+}
+
+impl FundingWindow {
+    pub(super) fn ready(
+        archive: &ArchiveState<'_>,
+        settlement: u64,
+        batch_end_ms: u64,
+        as_of_ms: u64,
+    ) -> Result<Option<Self>, Error> {
+        let clock = archive
+            .header()
+            .funding_clock
+            .as_ref()
+            .ok_or(Error::InvalidScreen)?;
+        let (interval, mark_delay) = match &archive.header().minute_clock {
+            Some(c) => (CandleInterval::Minute, c.mark_delay_ms),
+            None => (
+                CandleInterval::Hour,
+                archive.header().request.clock.mark_delay_ms,
+            ),
+        };
+        let duration = interval.milliseconds();
+        let from = settlement.checked_sub(WINDOW_MS).ok_or(Error::Arithmetic)?;
+        let through = settlement.checked_add(WINDOW_MS).ok_or(Error::Arithmetic)?;
+        let start = from / duration * duration;
+        let end = (through / duration * duration)
+            .checked_add(duration)
+            .ok_or(Error::Arithmetic)?;
+        let ready = end.checked_add(mark_delay).ok_or(Error::Arithmetic)?.max(
+            settlement
+                .checked_add(clock.rate_delay_ms)
+                .ok_or(Error::Arithmetic)?,
+        );
+        if end > batch_end_ms || ready > as_of_ms {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            from,
+            through,
+            start,
+            end,
+            interval,
+        }))
+    }
+
+    pub(super) fn project(
+        &self,
+        archive: &ArchiveState<'_>,
+        settlement: u64,
+        as_of_ms: u64,
+    ) -> Result<FundingEvidence, Error> {
+        let rate = archive.funding_rate(settlement, as_of_ms)?;
+        let duration = self.interval.milliseconds();
+        let mut bars = Vec::new();
+        let mut minimum: Option<Decimal> = None;
+        let mut maximum: Option<Decimal> = None;
+        let mut complete = true;
+        for start in (self.start..self.end).step_by(duration as usize) {
+            let p = archive.funding_mark_projection(start, self.interval, as_of_ms)?;
+            if let Some(bar) = p.candle {
+                minimum = Some(minimum.map_or(bar.values.low, |v| v.min(bar.values.low)));
+                maximum = Some(maximum.map_or(bar.values.high, |v| v.max(bar.values.high)));
+            } else {
+                complete = false;
+            }
+            bars.push(ScreenArchiveFundingMarkBar {
+                start_ms: start,
+                end_exclusive_ms: start.checked_add(duration).ok_or(Error::Arithmetic)?,
+                source: p.source,
+                unknown: p.unknown,
+            });
+        }
+        if !complete {
+            minimum = None;
+            maximum = None;
+        }
+        Ok(FundingEvidence {
+            rate,
+            bars,
+            minimum,
+            maximum,
+        })
+    }
 }
 
 impl ArchiveFundingState {
@@ -180,19 +295,6 @@ impl ArchiveFundingState {
     ) -> Result<Vec<ScreenArchiveFundingReport>, Error> {
         let position = open.position.as_ref().ok_or(Error::InvalidScreen)?;
         let schedule = open.sizing.funding.as_ref().ok_or(Error::InvalidScreen)?;
-        let clock = archive
-            .header()
-            .funding_clock
-            .as_ref()
-            .ok_or(Error::InvalidScreen)?;
-        let (interval, mark_delay) = match &archive.header().minute_clock {
-            Some(c) => (CandleInterval::Minute, c.mark_delay_ms),
-            None => (
-                CandleInterval::Hour,
-                archive.header().request.clock.mark_delay_ms,
-            ),
-        };
-        let duration = interval.milliseconds();
         let (f1_trigger, f2_trigger) = mark.trigger_windows();
         let f2_available = open
             .entry
@@ -204,44 +306,19 @@ impl ArchiveFundingState {
             .is_some();
         let mut reports = Vec::new();
         for &settlement in schedule.settlement_times_ms.iter().skip(self.next_index) {
-            let from = settlement.checked_sub(WINDOW_MS).ok_or(Error::Arithmetic)?;
-            let through = settlement.checked_add(WINDOW_MS).ok_or(Error::Arithmetic)?;
-            let start = from / duration * duration;
-            let end = (through / duration * duration)
-                .checked_add(duration)
-                .ok_or(Error::Arithmetic)?;
-            let ready = end.checked_add(mark_delay).ok_or(Error::Arithmetic)?.max(
-                settlement
-                    .checked_add(clock.rate_delay_ms)
-                    .ok_or(Error::Arithmetic)?,
-            );
-            if end > batch_end_ms || ready > as_of_ms {
+            let Some(window) = FundingWindow::ready(archive, settlement, batch_end_ms, as_of_ms)?
+            else {
                 break;
-            }
-            let rate = archive.funding_rate(settlement, as_of_ms)?;
-            let mut bars = Vec::new();
-            let mut minimum: Option<Decimal> = None;
-            let mut maximum: Option<Decimal> = None;
-            let mut complete = true;
-            for start in (start..end).step_by(duration as usize) {
-                let p = archive.funding_mark_projection(start, interval, as_of_ms)?;
-                if let Some(bar) = p.candle {
-                    minimum = Some(minimum.map_or(bar.values.low, |v| v.min(bar.values.low)));
-                    maximum = Some(maximum.map_or(bar.values.high, |v| v.max(bar.values.high)));
-                } else {
-                    complete = false;
-                }
-                bars.push(ScreenArchiveFundingMarkBar {
-                    start_ms: start,
-                    end_exclusive_ms: start.checked_add(duration).ok_or(Error::Arithmetic)?,
-                    source: p.source,
-                    unknown: p.unknown,
-                });
-            }
-            if !complete {
-                minimum = None;
-                maximum = None;
-            }
+            };
+            let FundingEvidence {
+                rate,
+                bars,
+                minimum,
+                maximum,
+            } = window.project(archive, settlement, as_of_ms)?;
+            let from = window.from;
+            let through = window.through;
+            let interval = window.interval;
             let mut f1 = variant(position, f1_trigger, from, through, true)?;
             let mut f2 = variant(position, f2_trigger, from, through, f2_available)?;
             price_range(&mut f1, position, rate.rate, minimum, maximum)?;

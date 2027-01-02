@@ -205,3 +205,7 @@ pub use simulation::entity::screen::{
     FoldReductionFill, FoldReductionOutcome, FoldReductionPricingScenario, FoldReductionReference,
     FoldReductionResolution, FoldReductionResolutionUnknown,
 };
+
+pub use simulation::entity::screen::{
+    FoldFundingBatch, FoldFundingExposure, FoldFundingSettlement, FoldUnexpectedFunding,
+};
