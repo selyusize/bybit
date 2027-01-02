@@ -1,5 +1,6 @@
 use super::expenses::{ExpenseProjection, ExternalExpenseSchedule, RubExhaustion, valid_label};
-use super::period::{EquityRange, PeriodKind};
+use super::period::{EquityRange, PeriodKind, WeekCounts, WeekLane};
+use super::statistics::WeeklyStatistics;
 use crate::Error;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -81,6 +82,8 @@ pub struct RubWeek {
     pub period: PeriodKind,
     pub opening: RubPoint,
     pub closing: RubPoint,
+    pub f1: RubWeekLane,
+    pub f2: RubWeekLane,
 }
 
 #[derive(Debug, Serialize)]
@@ -89,6 +92,8 @@ pub struct RubScenarioReport {
     pub initial_outlay: RubInitialOutlay,
     pub weeks: Vec<RubWeek>,
     pub current: RubPoint,
+    pub f1: RubWeeklySummary,
+    pub f2: RubWeeklySummary,
     pub external_costs_included: bool,
     pub actual_external_costs_verified: bool,
     pub f1_exhaustion: RubExhaustion,
@@ -98,6 +103,127 @@ pub struct RubScenarioReport {
     pub declared_registered_no_later_than_start: bool,
     pub actual_fx_verified: bool,
     pub confirmation_eligible: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RubWeekLane {
+    #[serde(flatten)]
+    pub lane: WeekLane,
+    pub unknown: Option<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RubWeeklySummary {
+    #[serde(flatten)]
+    pub counts: WeekCounts,
+    pub statistics: WeeklyStatistics,
+    pub remaining_to_500000_rub: Option<EquityRange>,
+    pub remaining_unknown: Option<&'static str>,
+}
+
+fn rub_return(start: EquityRange, end: EquityRange) -> Option<EquityRange> {
+    if start.minimum <= Decimal::ZERO || start.minimum > start.maximum || end.minimum > end.maximum
+    {
+        return None;
+    }
+    let low_denominator = if end.minimum < Decimal::ZERO {
+        start.minimum
+    } else {
+        start.maximum
+    };
+    let high_denominator = if end.maximum < Decimal::ZERO {
+        start.maximum
+    } else {
+        start.minimum
+    };
+    let minimum = end
+        .minimum
+        .checked_div(low_denominator)?
+        .checked_sub(Decimal::ONE)?
+        .normalize();
+    let maximum = end
+        .maximum
+        .checked_div(high_denominator)?
+        .checked_sub(Decimal::ONE)?
+        .normalize();
+    if (minimum == -Decimal::ONE && end.minimum != Decimal::ZERO)
+        || (maximum == -Decimal::ONE && end.maximum != Decimal::ZERO)
+    {
+        return None;
+    }
+    (minimum <= maximum).then_some(EquityRange { minimum, maximum })
+}
+
+impl RubWeekLane {
+    pub(super) fn evaluate(
+        period: PeriodKind,
+        usdt: &WeekLane,
+        opening: &RubLaneValue,
+        closing: &RubLaneValue,
+    ) -> Self {
+        let (fraction, unknown) = if usdt.return_fraction.is_none() {
+            (None, Some("usdt_week_return_unknown"))
+        } else {
+            match (
+                opening.net_after_expenses_rub,
+                closing.net_after_expenses_rub,
+            ) {
+                (Some(a), Some(b)) if a.minimum > Decimal::ZERO => {
+                    let range = rub_return(a, b);
+                    (
+                        range,
+                        range.is_none().then_some("decimal_range_or_precision"),
+                    )
+                }
+                (Some(a), _) if a.minimum <= Decimal::ZERO => {
+                    (None, Some("nonpositive_opening_capital"))
+                }
+                (None, _) => (None, opening.net_unknown.or(Some("opening_rub_unknown"))),
+                (_, None) => (None, closing.net_unknown.or(Some("closing_rub_unknown"))),
+                _ => (None, Some("invalid_rub_equity_range")),
+            }
+        };
+        Self {
+            lane: WeekLane::from_fraction(period, fraction),
+            unknown,
+        }
+    }
+}
+
+fn remaining_to_goal(current: EquityRange) -> Option<EquityRange> {
+    let target = Decimal::from(500_000);
+    Some(EquityRange {
+        minimum: if current.maximum >= target {
+            Decimal::ZERO
+        } else {
+            target.checked_sub(current.maximum)?.normalize()
+        },
+        maximum: if current.minimum >= target {
+            Decimal::ZERO
+        } else {
+            target.checked_sub(current.minimum)?.normalize()
+        },
+    })
+}
+
+impl RubWeeklySummary {
+    pub(super) fn summarize<'a>(
+        weeks: impl Iterator<Item = &'a WeekLane> + Clone,
+        before: u64,
+        current: &RubLaneValue,
+    ) -> Self {
+        let remaining_to_500000_rub = current.net_after_expenses_rub.and_then(remaining_to_goal);
+        Self {
+            counts: WeekCounts::from_weeks(weeks.clone(), before),
+            statistics: WeeklyStatistics::from_weeks(weeks),
+            remaining_to_500000_rub,
+            remaining_unknown: if remaining_to_500000_rub.is_some() {
+                None
+            } else {
+                current.net_unknown.or(Some("decimal_range_or_precision"))
+            },
+        }
+    }
 }
 
 impl FxQuote {
@@ -369,5 +495,65 @@ mod tests {
             Decimal::ONE,
         );
         assert_eq!(value.unknown, Some("decimal_range_or_precision"));
+    }
+    #[test]
+    fn signed_terminal_net_range_uses_negative_denominator_extrema() {
+        let start = EquityRange {
+            minimum: Decimal::from(100),
+            maximum: Decimal::from(200),
+        };
+        let end = EquityRange {
+            minimum: Decimal::from(-50),
+            maximum: Decimal::from(-20),
+        };
+        assert_eq!(
+            rub_return(start, end),
+            Some(EquityRange {
+                minimum: "-1.5".parse().unwrap(),
+                maximum: "-1.1".parse().unwrap(),
+            })
+        );
+        let end = EquityRange {
+            minimum: Decimal::from(-50),
+            maximum: Decimal::from(120),
+        };
+        assert_eq!(
+            rub_return(start, end),
+            Some(EquityRange {
+                minimum: "-1.5".parse().unwrap(),
+                maximum: "0.2".parse().unwrap(),
+            })
+        );
+        assert!(rub_return(EquityRange::point(Decimal::ZERO), end).is_none());
+    }
+
+    #[test]
+    fn remaining_goal_range_is_clamped_only_after_subtracting_known_equity() {
+        assert_eq!(
+            remaining_to_goal(EquityRange {
+                minimum: Decimal::from(499_000),
+                maximum: Decimal::from(501_000),
+            }),
+            Some(EquityRange {
+                minimum: Decimal::ZERO,
+                maximum: Decimal::from(1000),
+            })
+        );
+        assert_eq!(
+            remaining_to_goal(EquityRange::point(Decimal::from(510_000))),
+            Some(EquityRange::point(Decimal::ZERO))
+        );
+        assert!(remaining_to_goal(EquityRange::point(Decimal::MIN)).is_none());
+    }
+    #[test]
+    fn nonzero_terminal_ratio_lost_to_decimal_precision_is_not_exact_zero() {
+        let start = EquityRange::point(Decimal::MAX);
+        let tiny = Decimal::from_parts(1, 0, 0, false, 28);
+        assert!(rub_return(start, EquityRange::point(tiny)).is_none());
+        assert!(rub_return(start, EquityRange::point(-tiny)).is_none());
+        assert_eq!(
+            rub_return(start, EquityRange::point(Decimal::ZERO)),
+            Some(EquityRange::point(-Decimal::ONE))
+        );
     }
 }

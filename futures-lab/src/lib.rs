@@ -173,6 +173,6 @@ pub use simulation::entity::weekly_report::{
     EquityComponents, EquityPoint, EquityRange, EquitySource, ExpenseCurrency, ExpenseProjection,
     ExternalExpense, ExternalExpenseSchedule, FxQuote, FxSale, FxScenario, LaneEquity, PeriodKind,
     RubExhaustion, RubInitialOutlay, RubLaneValue, RubPoint, RubScenarioReport, RubWeek,
-    SampledDrawdown, ScreenWeeklyReport, TargetStatus, WeekCountRange, WeekLane, WeekStatus,
-    WeeklyRow, WeeklyStatistics, WeeklySummary,
+    RubWeekLane, RubWeeklySummary, SampledDrawdown, ScreenWeeklyReport, TargetStatus,
+    WeekCountRange, WeekCounts, WeekLane, WeekStatus, WeeklyRow, WeeklyStatistics, WeeklySummary,
 };

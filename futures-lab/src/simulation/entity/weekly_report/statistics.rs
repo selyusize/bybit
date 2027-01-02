@@ -132,9 +132,7 @@ impl WeeklyStatistics {
         let mut invalid = false;
         for week in weeks.filter(|w| w.status != WeekStatus::Partial) {
             result.full_weeks += 1;
-            let known = week
-                .return_fraction
-                .filter(|r| r.minimum >= -Decimal::ONE && r.minimum <= r.maximum);
+            let known = week.return_fraction.filter(|r| r.minimum <= r.maximum);
             invalid |= week.return_fraction.is_some() && known.is_none();
             if let Some(range) = known {
                 minimum.push(range.minimum);
@@ -176,8 +174,17 @@ impl WeeklyStatistics {
             });
             return result;
         }
-        let growth_min = growth(&minimum);
-        let growth_max = growth(&maximum);
+        let terminal_deficit = minimum.iter().any(|r| *r < -Decimal::ONE);
+        let growth_min = if terminal_deficit {
+            None
+        } else {
+            growth(&minimum)
+        };
+        let growth_max = if terminal_deficit {
+            None
+        } else {
+            growth(&maximum)
+        };
         minimum.sort_unstable();
         maximum.sort_unstable();
         result.minimum_return = interval(minimum.first().copied(), maximum.first().copied());
@@ -191,7 +198,9 @@ impl WeeklyStatistics {
             growth_min.and_then(|v| geometric(v, result.full_weeks)),
             growth_max.and_then(|v| geometric(v, result.full_weeks)),
         );
-        result.return_statistics_unknown = if result.minimum_return.is_none()
+        result.return_statistics_unknown = if terminal_deficit {
+            Some("negative_compounding_factor")
+        } else if result.minimum_return.is_none()
             || result.median_return.is_none()
             || result.arithmetic_mean.is_none()
             || result.cumulative_return.is_none()

@@ -763,6 +763,22 @@ fn monthly_external_cost_is_counted_once_across_week_boundaries() {
     );
     assert_eq!(scenario["weeks"][4]["closing"], scenario["current"]);
     assert_eq!(r["current_usdt"]["f1"]["equity"]["minimum"], "100");
+    for (i, expected) in ["0", "0", "0", "-0.05", "0"].iter().enumerate() {
+        assert_eq!(
+            scenario["weeks"][i]["f1"]["return_fraction"]["minimum"],
+            *expected
+        );
+    }
+    assert_eq!(scenario["f1"]["negative"], 1);
+    assert_eq!(scenario["f1"]["below_target"], 4);
+    assert_eq!(
+        scenario["f1"]["statistics"]["cumulative_return"]["minimum"],
+        "-0.05"
+    );
+    assert_eq!(
+        scenario["f2"]["remaining_to_500000_rub"]["maximum"],
+        "490500"
+    );
 }
 
 #[test]
@@ -929,6 +945,13 @@ fn rub_capital_exhaustion_remains_visible_and_future_fx_does_not_restart_it() {
         "prior_possible_rub_capital_exhaustion"
     );
     assert_eq!(scenario["current"]["expenses"]["cumulative_rub"], "10000");
+    assert_eq!(
+        scenario["weeks"][0]["f1"]["return_fraction"]["minimum"],
+        "-1"
+    );
+    assert!(scenario["weeks"][1]["f1"]["return_fraction"].is_null());
+    assert_eq!(scenario["f1"]["target_status"], "not_met_in_scenario");
+    assert!(scenario["f1"]["remaining_to_500000_rub"].is_null());
 }
 
 #[test]
@@ -975,4 +998,176 @@ fn malformed_external_cost_schedule_fails_without_partial_output() {
         assert!(!output.status.success(), "{input}");
         assert!(output.stdout.is_empty());
     }
+}
+
+#[test]
+fn rub_weekly_target_distinguishes_fx_gain_from_flat_usdt() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = fixture(root.path(), 336 + 1, None);
+    let mut input = expense_input(&journal);
+    input["scenarios"][0]["sell"] = json!({"kind":"fixed","quote":fx_quote(BASE,"105","0","0")});
+    let result = report_fx(&journal, &input);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let r: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let s = &r["rub_scenarios"][0];
+    assert_eq!(s["weeks"][0]["f1"]["return_fraction"]["minimum"], "0.05");
+    assert_eq!(s["weeks"][0]["f1"]["status"], "at_or_above_target");
+    assert_eq!(s["weeks"][1]["f1"]["return_fraction"]["maximum"], "0");
+    assert_eq!(s["weeks"][2]["f1"]["status"], "partial");
+    assert_eq!(s["f1"]["full_weeks"], 2);
+    assert_eq!(s["f1"]["at_or_above_target"], 1);
+    assert_eq!(s["f1"]["below_target"], 1);
+    assert_eq!(s["f1"]["statistics"]["success_fraction"]["minimum"], "0.5");
+    assert_eq!(s["f2"]["target_status"], "not_met_in_scenario");
+    assert_eq!(s["f1"]["remaining_to_500000_rub"]["minimum"], "489500");
+    assert_eq!(r["f1"]["at_or_above_target"], 0);
+    assert_eq!(s["current"]["f1"]["fx_effect_rub"]["minimum"], "500");
+    assert!(r["current_rub"].is_null());
+}
+
+#[test]
+fn rub_weekly_gap_cannot_be_filled_with_a_known_fx_quote() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = fixture(root.path(), 168, Some(40));
+    let input = expense_input(&journal);
+    let result = report_fx(&journal, &input);
+    assert!(result.status.success());
+    let r: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let s = &r["rub_scenarios"][0];
+    assert!(s["weeks"][0]["f1"]["return_fraction"].is_null());
+    assert_eq!(s["weeks"][0]["f1"]["unknown"], "usdt_week_return_unknown");
+    assert_eq!(s["f1"]["statistics"]["unknown_weeks"], 1);
+    assert_eq!(s["f1"]["statistics"]["success_fraction"]["minimum"], "0");
+    assert_eq!(s["f1"]["statistics"]["success_fraction"]["maximum"], "1");
+    assert_eq!(s["f1"]["target_status"], "unknown");
+}
+
+#[test]
+fn rub_known_failure_survives_unknown_later_fx_and_expenses() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = fixture(root.path(), 336, None);
+    let mut input = expense_input(&journal);
+    input["scenarios"][0]["sell"] =
+        json!({"kind":"at_boundaries","quotes":[fx_quote(BASE + WEEK, "100","0","0")]});
+    let result = report_fx(&journal, &input);
+    assert!(result.status.success());
+    let r: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let s = &r["rub_scenarios"][0];
+    assert_eq!(s["weeks"][0]["f1"]["return_fraction"]["minimum"], "0");
+    assert!(s["weeks"][1]["f1"]["return_fraction"].is_null());
+    assert_eq!(s["f1"]["target_status"], "not_met_in_scenario");
+    assert_eq!(s["f1"]["statistics"]["unknown_weeks"], 1);
+    assert_eq!(s["f1"]["statistics"]["success_fraction"]["maximum"], "0.5");
+    assert!(s["f1"]["statistics"]["geometric_mean"].is_null());
+    assert!(s["f1"]["remaining_to_500000_rub"].is_null());
+    input["scenarios"][0]["sell"] = json!({"kind":"fixed","quote":fx_quote(BASE,"100","0","0")});
+    input["scenarios"][0]["external_expenses"] = Value::Null;
+    let output = report_fx(&journal, &input);
+    assert!(output.status.success());
+    let r: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let s = &r["rub_scenarios"][0];
+    assert_eq!(s["f1"]["target_status"], "unknown");
+    assert_eq!(s["f1"]["statistics"]["unknown_weeks"], 2);
+    assert_eq!(s["weeks"][0]["f1"]["unknown"], "expenses_not_registered");
+    assert!(s["f1"]["remaining_to_500000_rub"].is_null());
+}
+
+#[test]
+fn rub_partial_and_prestart_periods_never_enter_full_week_statistics() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = fixture_with(root.path(), 337, None, false, BASE - WEEK - HOUR);
+    let input = expense_input(&journal);
+    let result = report_fx(&journal, &input);
+    assert!(result.status.success());
+    let r: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let s = &r["rub_scenarios"][0];
+    assert_eq!(s["f1"]["before_start_full_weeks"], 1);
+    assert_eq!(s["f1"]["full_weeks"], 1);
+    assert_eq!(s["f1"]["partial"], 2);
+    assert_eq!(s["f1"]["statistics"]["full_weeks"], 1);
+    assert_eq!(s["f1"]["statistics"]["known_weeks"], 1);
+    assert_eq!(s["weeks"][0]["f1"]["status"], "partial");
+    assert_eq!(s["weeks"][0]["f1"]["return_fraction"]["minimum"], "0");
+    assert_eq!(s["weeks"][2]["f2"]["status"], "partial");
+}
+
+#[test]
+fn rub_terminal_net_loss_is_visible_and_not_compounded_as_a_gain() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = fixture(root.path(), 168, None);
+    for (amount, fraction, remaining, cumulative) in [
+        (
+            "10000",
+            "-1",
+            "500000",
+            json!({"minimum":"-1","maximum":"-1"}),
+        ),
+        ("11000", "-1.1", "501000", Value::Null),
+    ] {
+        let mut input = expense_input(&journal);
+        input["scenarios"][0]["external_expenses"]["entries"] =
+            json!([expense("terminal", BASE, BASE, amount)]);
+        let output = report_fx(&journal, &input);
+        assert!(output.status.success());
+        let r: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let s = &r["rub_scenarios"][0];
+        let f1 = &s["f1"];
+        assert_eq!(s["weeks"][0]["f1"]["return_fraction"]["minimum"], fraction);
+        assert_eq!(s["f1_exhaustion"]["definite_at_ms"], BASE + WEEK);
+        assert_eq!(f1["target_status"], "not_met_in_scenario");
+        assert_eq!(f1["statistics"]["known_weeks"], 1);
+        assert_eq!(f1["statistics"]["minimum_return"]["minimum"], fraction);
+        assert_eq!(f1["statistics"]["success_fraction"]["maximum"], "0");
+        assert_eq!(f1["remaining_to_500000_rub"]["maximum"], remaining);
+        assert_eq!(f1["statistics"]["cumulative_return"], cumulative);
+        if amount == "11000" {
+            assert!(f1["statistics"]["geometric_mean"].is_null());
+            assert_eq!(
+                f1["statistics"]["return_statistics_unknown"],
+                "negative_compounding_factor"
+            );
+        }
+    }
+}
+
+#[test]
+fn rub_single_full_week_can_meet_target_without_proving_real_returns() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = fixture(root.path(), 169, None);
+    let mut input = expense_input(&journal);
+    input["scenarios"][0]["sell"] = json!({"kind":"fixed","quote":fx_quote(BASE,"105","0","0")});
+    let result = report_fx(&journal, &input);
+    assert!(result.status.success());
+    let r: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let s = &r["rub_scenarios"][0];
+    assert_eq!(s["f1"]["target_status"], "met_in_scenario");
+    assert_eq!(s["f1"]["statistics"]["geometric_mean"]["minimum"], "0.05");
+    assert_eq!(s["f1"]["partial"], 1);
+    assert_eq!(s["actual_fx_verified"], false);
+    assert_eq!(s["confirmation_eligible"], false);
+    assert_eq!(s["tax_status"], "before_tax");
+    assert!(r["current_rub"].is_null());
+}
+
+#[test]
+fn rub_negative_short_week_uses_recorded_equity_not_another_trade() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = fixture_with(root.path(), 168, None, true, BASE);
+    let input = expense_input(&journal);
+    let result = report_fx(&journal, &input);
+    assert!(result.status.success());
+    let r: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let s = &r["rub_scenarios"][0];
+    assert_eq!(s["weeks"][0]["f1"]["status"], "negative");
+    assert_eq!(
+        s["weeks"][0]["f1"]["return_fraction"],
+        r["weeks"][0]["f1"]["return_fraction"]
+    );
+    assert_eq!(s["f1"]["negative"], 1);
+    assert_eq!(s["f1"]["target_status"], "not_met_in_scenario");
+    assert_eq!(r["journal"]["summary"]["position_unresolved"], true);
 }

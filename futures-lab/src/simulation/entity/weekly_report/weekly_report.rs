@@ -1,7 +1,9 @@
-use super::conversion::{FxFile, RubLaneValue, RubPoint, RubScenarioReport, RubWeek};
+use super::conversion::{
+    FxFile, RubLaneValue, RubPoint, RubScenarioReport, RubWeek, RubWeekLane, RubWeeklySummary,
+};
 use super::expenses::{ExpenseBook, RubExhaustion};
 use super::financial::{DrawdownState, EquityComponents, SampledDrawdown};
-use super::period::{EquityRange, PeriodKind, TARGET, WeekLane, WeekStatus};
+use super::period::{EquityRange, PeriodKind, TARGET, TargetStatus, WeekCounts, WeekLane};
 use super::statistics::WeeklyStatistics;
 use crate::{
     Error,
@@ -80,14 +82,6 @@ pub struct WeeklyRow {
     pub reasons: BTreeMap<String, u64>,
     pub f1: WeekLane,
     pub f2: WeekLane,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TargetStatus {
-    NotMetInScenario,
-    MetInScenario,
-    Unknown,
 }
 
 #[derive(Debug, Serialize)]
@@ -184,20 +178,7 @@ fn evaluate(
         }
         _ => None,
     };
-    let status = if period == PeriodKind::Partial {
-        WeekStatus::Partial
-    } else {
-        match fraction {
-            Some(r) if r.minimum >= TARGET => WeekStatus::AtOrAboveTarget,
-            Some(r) if r.maximum < Decimal::ZERO => WeekStatus::Negative,
-            Some(r) if r.minimum >= Decimal::ZERO && r.maximum < TARGET => WeekStatus::BelowTarget,
-            _ => WeekStatus::Unknown,
-        }
-    };
-    Ok(WeekLane {
-        return_fraction: fraction,
-        status,
-    })
+    Ok(WeekLane::from_fraction(period, fraction))
 }
 
 fn summarize<'a>(
@@ -205,41 +186,19 @@ fn summarize<'a>(
     before: u64,
     drawdown: SampledDrawdown,
 ) -> WeeklySummary {
-    let mut result = WeeklySummary {
-        full_weeks: 0,
-        at_or_above_target: 0,
-        below_target: 0,
-        negative: 0,
-        unknown: 0,
-        partial: 0,
-        before_start_full_weeks: before,
-        target_status: TargetStatus::Unknown,
+    let counts = WeekCounts::from_weeks(weeks.clone(), before);
+    WeeklySummary {
+        full_weeks: counts.full_weeks,
+        at_or_above_target: counts.at_or_above_target,
+        below_target: counts.below_target,
+        negative: counts.negative,
+        unknown: counts.unknown,
+        partial: counts.partial,
+        before_start_full_weeks: counts.before_start_full_weeks,
+        target_status: counts.target_status,
         drawdown,
-        statistics: WeeklyStatistics::from_weeks(weeks.clone()),
-    };
-    let mut failed = false;
-    for week in weeks {
-        match week.status {
-            WeekStatus::Partial => {
-                result.partial += 1;
-                continue;
-            }
-            WeekStatus::AtOrAboveTarget => result.at_or_above_target += 1,
-            WeekStatus::BelowTarget => result.below_target += 1,
-            WeekStatus::Negative => result.negative += 1,
-            WeekStatus::Unknown => result.unknown += 1,
-        }
-        result.full_weeks += 1;
-        failed |= week.return_fraction.is_some_and(|r| r.maximum < TARGET);
+        statistics: WeeklyStatistics::from_weeks(weeks),
     }
-    result.target_status = if failed {
-        TargetStatus::NotMetInScenario
-    } else if result.full_weeks > 0 && result.full_weeks == result.at_or_above_target {
-        TargetStatus::MetInScenario
-    } else {
-        TargetStatus::Unknown
-    };
-    result
 }
 
 impl ReportState {
@@ -496,6 +455,8 @@ impl ScreenWeeklyReport {
                     start_ms: week.start_ms,
                     end_exclusive_ms: week.end_exclusive_ms,
                     period: week.period,
+                    f1: RubWeekLane::evaluate(week.period, &week.f1, &opening.f1, &closing.f1),
+                    f2: RubWeekLane::evaluate(week.period, &week.f2, &opening.f2, &closing.f2),
                     opening,
                     closing,
                 });
@@ -514,7 +475,19 @@ impl ScreenWeeklyReport {
                     w.opening.expenses.cumulative_rub.is_some()
                         && w.closing.expenses.cumulative_rub.is_some()
                 });
+            let f1 = RubWeeklySummary::summarize(
+                weeks.iter().map(|w| &w.f1.lane),
+                self.f1.before_start_full_weeks,
+                &current.f1,
+            );
+            let f2 = RubWeeklySummary::summarize(
+                weeks.iter().map(|w| &w.f2.lane),
+                self.f2.before_start_full_weeks,
+                &current.f2,
+            );
             reports.push(RubScenarioReport {
+                f1,
+                f2,
                 declared_registered_no_later_than_start: scenario.registered_at_ms
                     <= self.range_start_ms,
                 scenario,
