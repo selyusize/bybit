@@ -4,6 +4,10 @@ pub use conversion::{
     FxQuote, FxSale, FxScenario, RubInitialOutlay, RubLaneValue, RubPoint, RubScenarioReport,
     RubWeek,
 };
+mod expenses;
+pub use expenses::{
+    ExpenseCurrency, ExpenseProjection, ExternalExpense, ExternalExpenseSchedule, RubExhaustion,
+};
 mod financial;
 mod period;
 pub use period::{EquityRange, PeriodKind, WeekLane, WeekStatus};

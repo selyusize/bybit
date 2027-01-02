@@ -170,8 +170,9 @@ pub use simulation::entity::screen::{
 pub use simulation::entity::screen_run::{ScreenJournalSeal, ScreenRunSummary, ScreenSealKind};
 
 pub use simulation::entity::weekly_report::{
-    EquityComponents, EquityPoint, EquityRange, EquitySource, FxQuote, FxSale, FxScenario,
-    LaneEquity, PeriodKind, RubInitialOutlay, RubLaneValue, RubPoint, RubScenarioReport, RubWeek,
+    EquityComponents, EquityPoint, EquityRange, EquitySource, ExpenseCurrency, ExpenseProjection,
+    ExternalExpense, ExternalExpenseSchedule, FxQuote, FxSale, FxScenario, LaneEquity, PeriodKind,
+    RubExhaustion, RubInitialOutlay, RubLaneValue, RubPoint, RubScenarioReport, RubWeek,
     SampledDrawdown, ScreenWeeklyReport, TargetStatus, WeekCountRange, WeekLane, WeekStatus,
     WeeklyRow, WeeklyStatistics, WeeklySummary,
 };

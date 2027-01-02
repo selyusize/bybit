@@ -694,3 +694,285 @@ fn fx_cannot_invent_open_short_equity_or_hide_unaffordable_conversion() {
         "usdt_equity_unknown"
     );
 }
+
+fn expense(id: &str, effective: u64, available: u64, amount: &str) -> Value {
+    json!({
+        "expense_id": id,
+        "source_ref": "synthetic-project-cost",
+        "allocation_method": "allocated_monthly_at_due_date",
+        "currency": "RUB",
+        "amount_rub": amount,
+        "effective_at_ms": effective,
+        "modeled_available_at_ms": available
+    })
+}
+
+fn expense_input(journal: &Path) -> Value {
+    let report = report(journal);
+    let mut input = fx_input(journal);
+    input["scenarios"][0]["buy"] = fx_quote(BASE, "100", "0", "0");
+    input["scenarios"][0]["sell"]["quote"] = fx_quote(BASE, "100", "0", "0");
+    input["scenarios"][0]["external_expenses"] = json!({
+        "source_ref": "synthetic-registered-complete-expenses",
+        "covered_from_ms": BASE,
+        "covered_through_exclusive_ms": report["run_as_of_ms"],
+        "modeled_available_at_ms": BASE,
+        "entries": []
+    });
+    input
+}
+
+#[test]
+fn monthly_external_cost_is_counted_once_across_week_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = fixture(root.path(), 5 * 168, None);
+    let mut input = expense_input(&journal);
+    input["scenarios"][0]["external_expenses"]["entries"] = json!([expense(
+        "server-month",
+        BASE + 3 * WEEK,
+        BASE + 3 * WEEK,
+        "500"
+    )]);
+    let result = report_fx(&journal, &input);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let r: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let scenario = &r["rub_scenarios"][0];
+    assert_eq!(scenario["external_costs_included"], true);
+    for (i, expected) in ["10000", "10000", "10000", "9500", "9500"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(
+            scenario["weeks"][i]["closing"]["f1"]["net_after_expenses_rub"]["minimum"],
+            *expected
+        );
+        assert_eq!(
+            scenario["weeks"][i]["closing"]["f1"]["rub"]["minimum"],
+            "10000"
+        );
+    }
+    assert_eq!(scenario["current"]["expenses"]["cumulative_rub"], "500");
+    assert_eq!(scenario["current"]["expenses"]["included_count"], 1);
+    assert_eq!(
+        scenario["current"]["f2"]["net_after_expenses_rub"]["minimum"],
+        "9500"
+    );
+    assert_eq!(scenario["weeks"][4]["closing"], scenario["current"]);
+    assert_eq!(r["current_usdt"]["f1"]["equity"]["minimum"], "100");
+}
+
+#[test]
+fn unknown_expenses_differ_from_registered_zero_and_partial_coverage() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = fixture(root.path(), 336, None);
+    let known = expense_input(&journal);
+    let mut missing = known.clone();
+    missing["scenarios"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("external_expenses");
+    let result = report_fx(&journal, &missing);
+    assert!(result.status.success());
+    let r: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let scenario = &r["rub_scenarios"][0];
+    assert_eq!(scenario["external_costs_included"], false);
+    assert_eq!(scenario["current"]["f1"]["rub"]["minimum"], "10000");
+    assert!(scenario["current"]["f1"]["net_after_expenses_rub"].is_null());
+    assert_eq!(
+        scenario["current"]["expenses"]["unknown"],
+        "expenses_not_registered"
+    );
+
+    let result = report_fx(&journal, &known);
+    assert!(result.status.success());
+    let r: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let scenario = &r["rub_scenarios"][0];
+    assert_eq!(scenario["external_costs_included"], true);
+    assert_eq!(scenario["current"]["expenses"]["cumulative_rub"], "0");
+    assert_eq!(scenario["current"]["expenses"]["included_count"], 0);
+    assert_eq!(
+        scenario["current"]["f1"]["net_after_expenses_rub"]["minimum"],
+        "10000"
+    );
+    assert_eq!(scenario["actual_external_costs_verified"], false);
+
+    let mut partial = known.clone();
+    partial["scenarios"][0]["external_expenses"]["covered_through_exclusive_ms"] =
+        json!(BASE + WEEK);
+    let result = report_fx(&journal, &partial);
+    assert!(result.status.success());
+    let r: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let scenario = &r["rub_scenarios"][0];
+    assert_eq!(
+        scenario["weeks"][0]["closing"]["f1"]["net_after_expenses_rub"]["minimum"],
+        "10000"
+    );
+    assert!(scenario["current"]["f1"]["net_after_expenses_rub"].is_null());
+    assert_eq!(
+        scenario["current"]["expenses"]["unknown"],
+        "expense_coverage_incomplete"
+    );
+    assert_eq!(scenario["external_costs_included"], false);
+
+    partial["scenarios"][0]["external_expenses"]["covered_through_exclusive_ms"] =
+        json!(BASE + 2 * WEEK);
+    partial["scenarios"][0]["external_expenses"]["modeled_available_at_ms"] =
+        json!(BASE + WEEK + 151);
+    let result = report_fx(&journal, &partial);
+    assert!(result.status.success());
+    let r: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(
+        r["rub_scenarios"][0]["weeks"][0]["closing"]["expenses"]["unknown"],
+        "expense_coverage_not_available"
+    );
+    assert_eq!(
+        r["rub_scenarios"][0]["current"]["f1"]["net_after_expenses_rub"]["minimum"],
+        "10000"
+    );
+}
+
+#[test]
+fn late_cost_is_unknown_at_old_boundary_and_counted_when_available() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = fixture(root.path(), 336, None);
+    let mut input = expense_input(&journal);
+    input["scenarios"][0]["external_expenses"]["entries"] = json!([
+        expense("late-cost", BASE + WEEK - 1, BASE + WEEK + 151, "500"),
+        expense(
+            "same-time-2",
+            BASE + 2 * WEEK - 1,
+            BASE + 2 * WEEK - 1,
+            "10.25"
+        ),
+        expense("same-time-1", BASE + 2 * WEEK - 1, BASE + WEEK, "0.75")
+    ]);
+    let result = report_fx(&journal, &input);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let r: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let scenario = &r["rub_scenarios"][0];
+    assert!(scenario["weeks"][0]["closing"]["expenses"]["cumulative_rub"].is_null());
+    assert_eq!(
+        scenario["weeks"][0]["closing"]["expenses"]["unknown"],
+        "due_expense_not_available"
+    );
+    assert!(scenario["weeks"][0]["closing"]["f1"]["net_after_expenses_rub"].is_null());
+    assert_eq!(
+        scenario["weeks"][0]["closing"],
+        scenario["weeks"][1]["opening"]
+    );
+    assert_eq!(scenario["current"]["expenses"]["cumulative_rub"], "511");
+    assert_eq!(scenario["current"]["expenses"]["included_count"], 3);
+    assert_eq!(
+        scenario["current"]["f1"]["net_after_expenses_rub"]["minimum"],
+        "9489"
+    );
+    assert_eq!(scenario["external_costs_included"], false);
+    input["scenarios"][0]["external_expenses"]["entries"][1]["amount_rub"] = json!("30.25");
+    let output = report_fx(&journal, &input);
+    assert!(output.status.success());
+    let changed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        changed["rub_scenarios"][0]["weeks"][0],
+        scenario["weeks"][0]
+    );
+}
+
+#[test]
+fn rub_capital_exhaustion_remains_visible_and_future_fx_does_not_restart_it() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = fixture(root.path(), 336, None);
+    let mut input = expense_input(&journal);
+    input["scenarios"][0]["external_expenses"]["entries"] =
+        json!([expense("all-capital", BASE, BASE, "10000")]);
+    input["scenarios"][0]["sell"] = json!({"kind":"at_boundaries","quotes":[
+        fx_quote(BASE + WEEK, "100", "0", "0"),
+        fx_quote(BASE + 2 * WEEK, "200", "0", "0")
+    ]});
+    let result = report_fx(&journal, &input);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let r: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let scenario = &r["rub_scenarios"][0];
+    assert_eq!(
+        scenario["weeks"][0]["opening"]["expenses"]["cumulative_rub"],
+        "0"
+    );
+    assert_eq!(
+        scenario["weeks"][0]["opening"]["f1"]["net_after_expenses_rub"]["minimum"],
+        "10000"
+    );
+    assert_eq!(
+        scenario["weeks"][0]["closing"]["f1"]["net_after_expenses_rub"]["minimum"],
+        "0"
+    );
+    assert_eq!(
+        scenario["weeks"][0]["closing"],
+        scenario["weeks"][1]["opening"]
+    );
+    assert_eq!(scenario["f1_exhaustion"]["possible_at_ms"], BASE + WEEK);
+    assert_eq!(scenario["f1_exhaustion"]["definite_at_ms"], BASE + WEEK);
+    assert_eq!(scenario["current"]["f1"]["rub"]["minimum"], "20000");
+    assert!(scenario["current"]["f1"]["net_after_expenses_rub"].is_null());
+    assert_eq!(
+        scenario["current"]["f1"]["net_unknown"],
+        "prior_possible_rub_capital_exhaustion"
+    );
+    assert_eq!(scenario["current"]["expenses"]["cumulative_rub"], "10000");
+}
+
+#[test]
+fn malformed_external_cost_schedule_fails_without_partial_output() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = fixture(root.path(), 24, None);
+    let mut original = expense_input(&journal);
+    original["scenarios"][0]["external_expenses"]["entries"] =
+        json!([expense("known", BASE + HOUR, BASE + HOUR, "500")]);
+    let mut cases = Vec::new();
+    for (field, invalid) in [
+        ("expense_id", json!("")),
+        ("allocation_method", json!(" ")),
+        ("source_ref", json!("")),
+        ("currency", json!("USDT")),
+        ("amount_rub", json!(500)),
+        ("amount_rub", json!("-500")),
+        ("amount_rub", json!("0")),
+        ("amount_rub", json!("1.001")),
+        ("effective_at_ms", json!(BASE - 1)),
+        ("effective_at_ms", json!(u64::MAX)),
+        ("modeled_available_at_ms", json!(u64::MAX)),
+        ("unexpected_field", json!(true)),
+    ] {
+        let mut input = original.clone();
+        input["scenarios"][0]["external_expenses"]["entries"][0][field] = invalid;
+        cases.push(input);
+    }
+    let mut duplicate = original.clone();
+    duplicate["scenarios"][0]["external_expenses"]["entries"] = json!([
+        expense("known", BASE + HOUR, BASE + HOUR, "500"),
+        expense("known", BASE + 2 * HOUR, BASE + 2 * HOUR, "500")
+    ]);
+    cases.push(duplicate);
+    let mut wrong_start = original.clone();
+    wrong_start["scenarios"][0]["external_expenses"]["covered_from_ms"] = json!(BASE + HOUR);
+    cases.push(wrong_start);
+    let mut outside_coverage = original.clone();
+    outside_coverage["scenarios"][0]["external_expenses"]["covered_through_exclusive_ms"] =
+        json!(BASE + HOUR);
+    cases.push(outside_coverage);
+    for input in cases {
+        let output = report_fx(&journal, &input);
+        assert!(!output.status.success(), "{input}");
+        assert!(output.stdout.is_empty());
+    }
+}

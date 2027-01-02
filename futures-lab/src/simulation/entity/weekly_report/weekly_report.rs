@@ -1,4 +1,5 @@
 use super::conversion::{FxFile, RubLaneValue, RubPoint, RubScenarioReport, RubWeek};
+use super::expenses::{ExpenseBook, RubExhaustion};
 use super::financial::{DrawdownState, EquityComponents, SampledDrawdown};
 use super::period::{EquityRange, PeriodKind, TARGET, WeekLane, WeekStatus};
 use super::statistics::WeeklyStatistics;
@@ -469,18 +470,50 @@ impl ScreenWeeklyReport {
                     converted
                 }
             };
-            let weeks = self
-                .weeks
-                .iter()
-                .map(|week| RubWeek {
+            let expense_book = ExpenseBook::new(
+                scenario.external_expenses.as_ref(),
+                self.range_start_ms,
+                self.run_as_of_ms,
+            )?;
+            let mut f1_exhaustion = RubExhaustion::default();
+            let mut f2_exhaustion = RubExhaustion::default();
+            let mut project = |point: &EquityPoint| {
+                let mut converted = convert(point);
+                converted.apply_expenses(
+                    expense_book.at(point.effective_at_ms, point.model_as_of_ms),
+                    &mut f1_exhaustion,
+                    &mut f2_exhaustion,
+                );
+                converted
+            };
+            let mut weeks: Vec<RubWeek> = Vec::with_capacity(self.weeks.len());
+            for week in &self.weeks {
+                let opening = weeks
+                    .last()
+                    .map_or_else(|| project(&week.opening), |prior| prior.closing.clone());
+                let closing = project(&week.closing);
+                weeks.push(RubWeek {
                     start_ms: week.start_ms,
                     end_exclusive_ms: week.end_exclusive_ms,
                     period: week.period,
-                    opening: convert(&week.opening),
-                    closing: convert(&week.closing),
-                })
-                .collect();
-            let current = convert(&self.current_usdt);
+                    opening,
+                    closing,
+                });
+            }
+            let current = match weeks.last() {
+                Some(week)
+                    if week.closing.effective_at_ms == self.current_usdt.effective_at_ms
+                        && week.closing.model_as_of_ms == self.current_usdt.model_as_of_ms =>
+                {
+                    week.closing.clone()
+                }
+                _ => project(&self.current_usdt),
+            };
+            let external_costs_included = current.expenses.cumulative_rub.is_some()
+                && weeks.iter().all(|w| {
+                    w.opening.expenses.cumulative_rub.is_some()
+                        && w.closing.expenses.cumulative_rub.is_some()
+                });
             reports.push(RubScenarioReport {
                 declared_registered_no_later_than_start: scenario.registered_at_ms
                     <= self.range_start_ms,
@@ -488,7 +521,10 @@ impl ScreenWeeklyReport {
                 initial_outlay,
                 weeks,
                 current,
-                external_costs_included: false,
+                external_costs_included,
+                actual_external_costs_verified: false,
+                f1_exhaustion,
+                f2_exhaustion,
                 tax_status: "before_tax",
                 assumption: "hypothetical_fx_on_same_usdt_journal_no_resizing_no_actual_conversion",
                 actual_fx_verified: false,

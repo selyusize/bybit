@@ -1,3 +1,4 @@
+use super::expenses::{ExpenseProjection, ExternalExpenseSchedule, RubExhaustion, valid_label};
 use super::period::{EquityRange, PeriodKind};
 use crate::Error;
 use rust_decimal::Decimal;
@@ -40,6 +41,7 @@ pub struct FxScenario {
     pub registered_at_ms: u64,
     pub buy: FxQuote,
     pub sell: FxSale,
+    pub external_expenses: Option<ExternalExpenseSchedule>,
 }
 
 #[derive(Debug, Serialize)]
@@ -57,14 +59,17 @@ pub struct RubLaneValue {
     pub conversion_fee_rub: Option<EquityRange>,
     pub fx_effect_rub: Option<EquityRange>,
     pub unknown: Option<&'static str>,
+    pub net_after_expenses_rub: Option<EquityRange>,
+    pub net_unknown: Option<&'static str>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct RubPoint {
     pub effective_at_ms: u64,
     pub model_as_of_ms: u64,
     pub basis: &'static str,
     pub sell_quote_effective_at_ms: Option<u64>,
+    pub expenses: ExpenseProjection,
     pub f1: RubLaneValue,
     pub f2: RubLaneValue,
 }
@@ -85,15 +90,14 @@ pub struct RubScenarioReport {
     pub weeks: Vec<RubWeek>,
     pub current: RubPoint,
     pub external_costs_included: bool,
+    pub actual_external_costs_verified: bool,
+    pub f1_exhaustion: RubExhaustion,
+    pub f2_exhaustion: RubExhaustion,
     pub tax_status: &'static str,
     pub assumption: &'static str,
     pub declared_registered_no_later_than_start: bool,
     pub actual_fx_verified: bool,
     pub confirmation_eligible: bool,
-}
-
-fn valid_label(value: &str) -> bool {
-    !value.trim().is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
 }
 
 impl FxQuote {
@@ -201,6 +205,7 @@ impl FxScenario {
             model_as_of_ms: as_of,
             basis: "conditional_sale_before_external_costs",
             sell_quote_effective_at_ms: quote.map(|q| q.effective_at_ms),
+            expenses: ExpenseProjection::unavailable("expenses_not_projected"),
             f1: sale(f1, quote, self.buy.rub_per_usdt),
             f2: sale(f2, quote, self.buy.rub_per_usdt),
         }
@@ -215,15 +220,39 @@ impl RubPoint {
             conversion_fee_rub: Some(EquityRange::point(outlay.fee_rub)),
             fx_effect_rub: Some(EquityRange::point(Decimal::ZERO)),
             unknown: None,
+            net_after_expenses_rub: None,
+            net_unknown: Some("expenses_not_projected"),
         };
         Self {
             effective_at_ms: at,
             model_as_of_ms: at,
             basis: "initial_rub_outlay",
             sell_quote_effective_at_ms: None,
+            expenses: ExpenseProjection::unavailable("expenses_not_projected"),
             f1: lane.clone(),
             f2: lane,
         }
+    }
+
+    pub(super) fn apply_expenses(
+        &mut self,
+        expenses: ExpenseProjection,
+        f1: &mut RubExhaustion,
+        f2: &mut RubExhaustion,
+    ) {
+        (self.f1.net_after_expenses_rub, self.f1.net_unknown) = f1.adjust(
+            self.effective_at_ms,
+            self.f1.rub,
+            self.f1.unknown,
+            &expenses,
+        );
+        (self.f2.net_after_expenses_rub, self.f2.net_unknown) = f2.adjust(
+            self.effective_at_ms,
+            self.f2.rub,
+            self.f2.unknown,
+            &expenses,
+        );
+        self.expenses = expenses;
     }
 }
 
@@ -235,6 +264,8 @@ impl RubLaneValue {
             conversion_fee_rub: None,
             fx_effect_rub: None,
             unknown: Some(reason),
+            net_after_expenses_rub: None,
+            net_unknown: Some("expenses_not_projected"),
         }
     }
 }
@@ -281,6 +312,8 @@ fn sale(equity: Option<EquityRange>, quote: Option<&FxQuote>, buy_rate: Decimal)
         conversion_fee_rub: Some(normalized_range(fee_min, fee_max)),
         fx_effect_rub: Some(normalized_range(fx_min, fx_max)),
         unknown: None,
+        net_after_expenses_rub: None,
+        net_unknown: Some("expenses_not_projected"),
     }
 }
 
