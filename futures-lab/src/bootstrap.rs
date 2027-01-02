@@ -161,6 +161,15 @@ pub fn read_dataset(
     Fetcher::new(LocalStore::new(root)).fetch(Query { reference })
 }
 
+pub fn read_selection_fold(
+    root: &std::path::Path,
+    fold: &crate::SelectionFold,
+    reference: &crate::DatasetRef,
+) -> Result<crate::VerifiedDataset, Error> {
+    fold.require_dataset(reference)?;
+    read_dataset(root, reference)
+}
+
 pub fn replay_dataset(
     dataset: &crate::VerifiedDataset,
     checkpoint: Option<&crate::ReplayCheckpoint>,

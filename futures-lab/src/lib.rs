@@ -176,3 +176,9 @@ pub use simulation::entity::weekly_report::{
     RubWeekLane, RubWeeklySummary, SampledDrawdown, ScreenWeeklyReport, TargetStatus,
     WeekCountRange, WeekCounts, WeekLane, WeekStatus, WeeklyRow, WeeklyStatistics, WeeklySummary,
 };
+
+pub use bootstrap::read_selection_fold;
+pub use simulation::entity::validation::{
+    FoldEntryDecision, FoldEntryTiming, FoldExitTiming, FoldOutcomeDecision, FoldOutcomeTiming,
+    FoldTimestamp, FoldWindow, SelectionFold,
+};

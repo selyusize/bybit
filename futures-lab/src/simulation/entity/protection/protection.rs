@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 const HOUR_MS: u64 = 3_600_000;
 pub(crate) const HOLD_MS: u64 = 168 * HOUR_MS;
-const ENTRY_MS: u64 = 2_000;
+pub(crate) const ENTRY_MS: u64 = 2_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct PriceEvidence<'a> {

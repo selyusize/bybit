@@ -150,4 +150,8 @@ pub enum Error {
     ScreenJournalIntegrity,
     #[error("Превышен допустимый размер журнала скрининга")]
     ScreenJournalLimit,
+    #[error("Некорректная геометрия времени окна исследования")]
+    InvalidValidationTiming,
+    #[error("Набор не соответствует выбранному окну исследования")]
+    ValidationFoldMismatch,
 }
