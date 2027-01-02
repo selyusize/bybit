@@ -5,6 +5,7 @@ use super::{
     ScreenSizingDisposition, ScreenSizingReport, ScreenSizingRequest,
     entry::EntryResolution,
     position::{flat_capital, open_geometry},
+    reduction::{FoldReductionReport, FoldReductionScenario, FoldReductionState},
     screen::receipt,
     selection::FoldCandidateState,
     size,
@@ -31,6 +32,8 @@ pub struct FoldOpeningScenario {
     pub entry: ScreenEntryScenario,
     pub account: ScreenArchiveAccountScenario,
     pub costs: Option<ScreenCosts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reduction: Option<FoldReductionScenario>,
     pub spec: Option<TermVersion<InstrumentSpec>>,
     pub fees: Vec<TermVersion<FeeRates>>,
     pub tiers: Vec<TermVersion<RiskSchedule>>,
@@ -43,6 +46,7 @@ pub enum FoldOpeningPhase {
     Flat,
     Pending,
     OpenUnresolved,
+    ReductionUnresolved,
 }
 
 #[derive(Debug, Serialize)]
@@ -50,6 +54,8 @@ pub struct FoldOpeningObservation {
     pub model_version: &'static str,
     pub candidate: FoldCandidateObservation,
     pub sizing: Option<ScreenSizingReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reduction: Option<FoldReductionReport>,
     pub phase: FoldOpeningPhase,
     pub confirmation_eligible: bool,
 }
@@ -77,6 +83,7 @@ pub(crate) struct FoldOpeningState<'a> {
     scenario: FoldOpeningScenario,
     terms: TradingTerms,
     resolution: EntryResolution,
+    reduction: Option<FoldReductionState>,
     phase: OpeningState,
 }
 
@@ -97,6 +104,11 @@ impl<'a> FoldOpeningState<'a> {
             return Err(Error::InvalidScreen);
         }
         let resolution = EntryResolution::new(scenario.entry.clone(), request.run_as_of_ms)?;
+        let reduction = scenario
+            .reduction
+            .clone()
+            .map(|registered| FoldReductionState::new(registered, request.run_as_of_ms))
+            .transpose()?;
         let mut terms = TradingTerms::new(&request.symbol)?;
         for fee in &scenario.fees {
             terms.append_fee(fee.clone())?;
@@ -115,6 +127,7 @@ impl<'a> FoldOpeningState<'a> {
             scenario,
             terms,
             resolution,
+            reduction,
             phase: OpeningState::Flat,
         })
     }
@@ -131,6 +144,14 @@ impl<'a> FoldOpeningState<'a> {
         match self.phase {
             OpeningState::Flat => FoldOpeningPhase::Flat,
             OpeningState::Pending(_) => FoldOpeningPhase::Pending,
+            OpeningState::Open(_)
+                if self
+                    .reduction
+                    .as_ref()
+                    .is_some_and(FoldReductionState::pending) =>
+            {
+                FoldOpeningPhase::ReductionUnresolved
+            }
             OpeningState::Open(_) => FoldOpeningPhase::OpenUnresolved,
         }
     }
@@ -180,10 +201,17 @@ impl<'a> FoldOpeningState<'a> {
         } else {
             None
         };
+        let reduction = match (&self.phase, &mut self.reduction) {
+            (OpeningState::Open(open), Some(reduction)) => {
+                Some(reduction.observe(open, &row, &self.market.header().current.request)?)
+            }
+            _ => None,
+        };
         Ok(FoldOpeningObservation {
             model_version: "F1-fold-opening-observation-v1",
             candidate: row.isolated(),
             sizing,
+            reduction,
             phase: self.phase(),
             confirmation_eligible: false,
         })
@@ -242,6 +270,7 @@ impl<'a> FoldOpeningState<'a> {
             FoldOpeningPhase::OpenUnresolved => {
                 self.phase = OpeningState::Open(Box::new(report.clone()))
             }
+            FoldOpeningPhase::ReductionUnresolved => return Err(Error::InvalidScreen),
         }
         Ok(report)
     }

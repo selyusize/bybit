@@ -195,3 +195,8 @@ pub use bootstrap::{FoldOpeningSession, create_selection_opening};
 pub use simulation::entity::screen::{
     FoldOpeningObservation, FoldOpeningPhase, FoldOpeningResolution, FoldOpeningScenario,
 };
+
+pub use simulation::entity::screen::{
+    FoldReductionIntent, FoldReductionReport, FoldReductionScenario, FoldReductionStatus,
+    FoldReductionUnknown, FoldReductionVariant,
+};

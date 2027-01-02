@@ -3315,6 +3315,19 @@ fn fold_fixture_for(
     futures_lab::ScreenArchiveRequest,
     futures_lab::FoldOpeningScenario,
 ) {
+    fold_fixture_with_mark(partition, None, None)
+}
+
+fn fold_fixture_with_mark(
+    partition: futures_lab::DatasetPartition,
+    mark_22: Option<(&str, &str, &str, &str)>,
+    omit_mark_hour: Option<u64>,
+) -> (
+    futures_lab::SelectionFold,
+    futures_lab::VerifiedDataset,
+    futures_lab::ScreenArchiveRequest,
+    futures_lab::FoldOpeningScenario,
+) {
     use futures_lab::{
         DatasetClass, DatasetRecord, DatasetRecordKind, DatasetSpec, ScreenArchiveClock,
         ScreenArchiveRequest, SelectionFold, read_dataset, seal_dataset,
@@ -3334,8 +3347,20 @@ fn fold_fixture_for(
             _ => ("101", "99", "100"),
         };
         for mark in [false, true] {
+            if mark && omit_mark_hour == Some(i) {
+                continue;
+            }
             let payload = if mark {
-                serde_json::json!({"open":close,"high":h,"low":l,"close":close})
+                {
+                    let (o, h, l, c) = if i == 22 {
+                        mark_22.unwrap_or((close, h, l, close))
+                    } else if i == 21 && mark_22.is_some() {
+                        ("108", "130", "95", "108")
+                    } else {
+                        (close, h, l, close)
+                    };
+                    serde_json::json!({"open":o,"high":h,"low":l,"close":c})
+                }
             } else {
                 serde_json::json!({"open":close,"high":h,"low":l,"close":close,"volume_base":"1","turnover_quote":"100"})
             };
@@ -3404,6 +3429,7 @@ fn fold_fixture_for(
             initial_balance: d("100"),
         },
         costs: Some(cost),
+        reduction: None,
         spec: Some(instrument),
         fees: vec![fold_version(
             start,
@@ -3600,4 +3626,153 @@ fn fold_opening_does_not_resolve_on_or_after_right_boundary() {
     assert_eq!(session.phase(), FoldOpeningPhase::Pending);
     assert!(session.position().is_none());
     assert!(session.resolve(signal + 400).is_err());
+}
+
+#[test]
+fn fold_reduction_selects_registered_path_only_after_complete_bar() {
+    use futures_lab::{
+        DatasetPartition, FoldOpeningPhase, FoldReductionScenario, FoldReductionStatus,
+        FoldReductionVariant, ScreenPathOrder, ScreenTriggerReason, create_selection_opening,
+    };
+    let (fold, data, request, mut scenario) = fold_fixture_with_mark(
+        DatasetPartition::Validation1,
+        Some(("108", "130", "95", "108")),
+        None,
+    );
+    let start = fold.window().start_ms;
+    let signal = start + 21 * HOUR;
+    for (variant, path, reason) in [
+        (
+            FoldReductionVariant::F1,
+            ScreenPathOrder::HighThenLow,
+            ScreenTriggerReason::Stop,
+        ),
+        (
+            FoldReductionVariant::F2,
+            ScreenPathOrder::HighThenLow,
+            ScreenTriggerReason::Profit,
+        ),
+        (
+            FoldReductionVariant::F2,
+            ScreenPathOrder::LowThenHigh,
+            ScreenTriggerReason::Stop,
+        ),
+    ] {
+        scenario.reduction = Some(FoldReductionScenario {
+            source_ref: "fixture:reduction".into(),
+            registered_at_ms: request.run_as_of_ms,
+            variant,
+            path,
+        });
+        let mut session =
+            create_selection_opening(&fold, &data, None, request.clone(), scenario.clone())
+                .unwrap();
+        fold_opening_warmup(&mut session, start);
+        session.resolve(signal + 400).unwrap();
+        let partial = session.observe(signal).unwrap().reduction.unwrap();
+        assert_eq!(partial.status, FoldReductionStatus::UnknownInterval);
+        assert_eq!(
+            partial.unknown,
+            Some(futures_lab::FoldReductionUnknown::PartialEntryHour)
+        );
+        assert!(partial.intent.is_none());
+        let row = session.observe(signal + HOUR).unwrap();
+        assert_eq!(row.phase, FoldOpeningPhase::ReductionUnresolved);
+        assert!(row.sizing.is_none());
+        let report = row.reduction.unwrap();
+        assert_eq!(report.status, FoldReductionStatus::FirstIntent);
+        assert!(report.conditional_on_survival);
+        assert_eq!(report.unknown_bar_count, 1);
+        assert!(!report.risk_path_verified);
+        let mut intent = report.intent.unwrap();
+        assert_eq!(intent.trigger.reason, reason);
+        assert_eq!(intent.quantity, d("0.05"));
+        assert!(intent.reduce_only);
+        assert_eq!(intent.stop, d("99.7"));
+        assert_eq!(intent.observed_at_ms, signal + 2 * HOUR + 150);
+        assert_eq!(intent.earliest_model_action_ms, signal + 2 * HOUR + 400);
+        assert_eq!(intent.mark_source.record.start_ms, signal + HOUR);
+        let original_intent = intent.clone();
+        intent.quantity = d("999");
+        let later = session
+            .observe(signal + 2 * HOUR)
+            .unwrap()
+            .reduction
+            .unwrap();
+        assert_eq!(later.status, FoldReductionStatus::PriorIntentUnresolved);
+        assert_eq!(later.intent.unwrap(), original_intent);
+        assert_eq!(session.position().unwrap().quantity, d("0.05"));
+        assert_eq!(session.phase(), FoldOpeningPhase::ReductionUnresolved);
+    }
+}
+
+#[test]
+fn fold_reduction_does_not_invent_trigger_or_accept_late_registration() {
+    use futures_lab::{
+        FoldReductionScenario, FoldReductionStatus, FoldReductionVariant, ScreenPathOrder,
+        create_selection_opening,
+    };
+    let (fold, data, request, mut scenario) = fold_fixture();
+    let start = fold.window().start_ms;
+    let signal = start + 21 * HOUR;
+    scenario.reduction = Some(FoldReductionScenario {
+        source_ref: "fixture:reduction".into(),
+        registered_at_ms: request.run_as_of_ms + 1,
+        variant: FoldReductionVariant::F1,
+        path: ScreenPathOrder::LowThenHigh,
+    });
+    assert!(
+        create_selection_opening(&fold, &data, None, request.clone(), scenario.clone()).is_err()
+    );
+    scenario.reduction.as_mut().unwrap().registered_at_ms = request.run_as_of_ms;
+    let mut session = create_selection_opening(&fold, &data, None, request, scenario).unwrap();
+    fold_opening_warmup(&mut session, start);
+    session.resolve(signal + 400).unwrap();
+    session.observe(signal).unwrap();
+    let no_trigger = session.observe(signal + HOUR).unwrap().reduction.unwrap();
+    assert_eq!(no_trigger.status, FoldReductionStatus::NoTrigger);
+    assert!(no_trigger.intent.is_none());
+    assert_eq!(session.position().unwrap().quantity, d("0.05"));
+}
+
+#[test]
+fn fold_reduction_missing_mark_remains_unknown_and_cannot_reopen() {
+    use futures_lab::{
+        DatasetPartition, FoldReductionScenario, FoldReductionStatus, FoldReductionUnknown,
+        FoldReductionVariant, ScreenPathOrder, create_selection_opening,
+    };
+    let (fold, data, request, mut scenario) =
+        fold_fixture_with_mark(DatasetPartition::Validation1, None, Some(22));
+    let start = fold.window().start_ms;
+    let signal = start + 21 * HOUR;
+    scenario.reduction = Some(FoldReductionScenario {
+        source_ref: "fixture:reduction".into(),
+        registered_at_ms: request.run_as_of_ms,
+        variant: FoldReductionVariant::F1,
+        path: ScreenPathOrder::LowThenHigh,
+    });
+    let mut session = create_selection_opening(&fold, &data, None, request, scenario).unwrap();
+    fold_opening_warmup(&mut session, start);
+    session.resolve(signal + 400).unwrap();
+    session.observe(signal).unwrap();
+    let row = session.observe(signal + HOUR).unwrap();
+    assert!(row.sizing.is_none());
+    let report = row.reduction.unwrap();
+    assert_eq!(report.status, FoldReductionStatus::UnknownInterval);
+    assert_eq!(
+        report.unknown,
+        Some(FoldReductionUnknown::MissingFromSnapshot)
+    );
+    assert_eq!(report.unknown_bar_count, 2);
+    assert!(report.intent.is_none());
+    let report = session
+        .observe(signal + 2 * HOUR)
+        .unwrap()
+        .reduction
+        .unwrap();
+    assert_eq!(report.status, FoldReductionStatus::FirstIntent);
+    assert!(report.conditional_on_survival);
+    assert_eq!(report.unknown_bar_count, 2);
+    assert!(!report.execution_verified);
+    assert_eq!(session.position().unwrap().quantity, d("0.05"));
 }

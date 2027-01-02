@@ -103,3 +103,10 @@ pub(crate) use opening::FoldOpeningState;
 pub use opening::{
     FoldOpeningObservation, FoldOpeningPhase, FoldOpeningResolution, FoldOpeningScenario,
 };
+
+mod reduction;
+
+pub use reduction::{
+    FoldReductionIntent, FoldReductionReport, FoldReductionScenario, FoldReductionStatus,
+    FoldReductionUnknown, FoldReductionVariant,
+};
