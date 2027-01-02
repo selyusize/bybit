@@ -312,6 +312,49 @@ impl<'a> ArchiveState<'a> {
         })
     }
 
+    pub(super) fn seed_warmup(&mut self, warmup: &super::FoldWarmup) -> Result<(), Error> {
+        let request = &self.header.request;
+        if self.next_start_ms != request.start_ms
+            || warmup.fold_start_ms != request.start_ms
+            || warmup.request.symbol != request.symbol
+            || warmup.request.clock != request.clock
+            || warmup.request.run_as_of_ms != request.run_as_of_ms
+        {
+            return Err(Error::InvalidScreen);
+        }
+        let first = warmup.bars.first().ok_or(Error::InvalidScreen)?.start_ms;
+        if warmup
+            .bars
+            .last()
+            .ok_or(Error::InvalidScreen)?
+            .end_exclusive_ms
+            != request.start_ms
+        {
+            return Err(Error::InvalidScreen);
+        }
+        let mut candidate = CandidateState::new(
+            &request.symbol,
+            DatasetAvailability::RestReceipt,
+            first,
+            request.latency,
+        )?;
+        for bar in &warmup.bars {
+            let row = candidate.observe(ScreenCandidateInput {
+                expected_start_ms: bar.start_ms,
+                decision_at_ms: bar.model_as_of_ms,
+                contract: bar.contract.as_ref().map(|e| &e.candle),
+                mark: bar.mark.as_ref().map(|e| &e.candle),
+                costs: None,
+                exposure: TrendExposure::Unknown,
+            })?;
+            if row.candidate.is_some() || row.trend.is_some_and(|t| t.candidate.is_some()) {
+                return Err(Error::InvalidScreen);
+            }
+        }
+        self.candidate = candidate;
+        Ok(())
+    }
+
     pub(crate) fn header(&self) -> &ScreenArchiveHeader {
         &self.header
     }

@@ -91,3 +91,8 @@ mod warmup;
 
 pub(crate) use warmup::warmup;
 pub use warmup::{FoldWarmup, FoldWarmupBar, FoldWarmupEvidence, FoldWarmupRequest};
+
+mod selection;
+
+pub(crate) use selection::FoldCandidateState;
+pub use selection::{FoldCandidateHeader, FoldCandidateObservation};

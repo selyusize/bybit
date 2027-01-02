@@ -187,3 +187,6 @@ pub use bootstrap::read_selection_warmup;
 pub use simulation::entity::screen::{
     FoldWarmup, FoldWarmupBar, FoldWarmupEvidence, FoldWarmupRequest,
 };
+
+pub use bootstrap::{FoldCandidateSession, create_selection_candidates};
+pub use simulation::entity::screen::{FoldCandidateHeader, FoldCandidateObservation};

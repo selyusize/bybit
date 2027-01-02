@@ -977,6 +977,51 @@ pub fn create_screen_archive_candidates(
     })
 }
 
+pub struct FoldCandidateSession<'a> {
+    state: crate::simulation::entity::screen::FoldCandidateState<'a>,
+    failed: bool,
+}
+
+impl FoldCandidateSession<'_> {
+    pub fn header(&self) -> &crate::FoldCandidateHeader {
+        self.state.header()
+    }
+
+    pub fn observe(
+        &mut self,
+        expected_start_ms: u64,
+        costs: Option<&crate::ScreenCosts>,
+    ) -> Result<crate::FoldCandidateObservation, Error> {
+        use crate::simulation::command::observe_fold_candidate::{Command, Handler};
+        if self.failed {
+            return Err(Error::InvalidScreen);
+        }
+        let result = Handler.handle(Command {
+            state: &mut self.state,
+            expected_start_ms,
+            costs,
+        });
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+pub fn create_selection_candidates<'a>(
+    fold: &crate::SelectionFold,
+    current: &'a crate::VerifiedDataset,
+    previous: Option<(&crate::VerifiedDataset, u16)>,
+    request: crate::ScreenArchiveRequest,
+) -> Result<FoldCandidateSession<'a>, Error> {
+    Ok(FoldCandidateSession {
+        state: crate::simulation::entity::screen::FoldCandidateState::new(
+            fold, current, previous, request,
+        )?,
+        failed: false,
+    })
+}
+
 pub struct ScreenArchiveEntrySession<'a> {
     state: crate::simulation::entity::screen::ArchiveEntryState<'a>,
     failed: bool,

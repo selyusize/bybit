@@ -48,3 +48,5 @@ pub(crate) mod observe_screen_archive_position;
 pub(crate) mod resolve_screen_archive_position;
 
 pub(crate) mod run_screen;
+
+pub(crate) mod observe_fold_candidate;

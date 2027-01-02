@@ -553,3 +553,280 @@ fn warmup_rejects_conflicting_causal_bars_but_not_unavailable_payload() {
     assert!(result.bars[20].contract.is_none());
     assert!(result.bars[19].contract.is_some());
 }
+
+fn fold_request(fold: &SelectionFold) -> futures_lab::ScreenArchiveRequest {
+    let w = fold.window();
+    let mut clock = warmup_request(w.start_ms).clock;
+    clock.archive_as_of_ms = w.end_exclusive_ms + HOUR;
+    clock.contract_delay_ms = 0;
+    clock.mark_delay_ms = 0;
+    clock.decision_delay_ms = 0;
+    futures_lab::ScreenArchiveRequest {
+        symbol: "ETHUSDT".into(),
+        start_ms: w.start_ms,
+        end_exclusive_ms: w.end_exclusive_ms,
+        latency: futures_lab::ScreenLatency::Ms250,
+        clock,
+        run_as_of_ms: w.end_exclusive_ms + HOUR,
+    }
+}
+
+fn fold_dataset(
+    partition: DatasetPartition,
+    rows: Vec<DatasetRecord>,
+) -> futures_lab::VerifiedDataset {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(partition.path_name())).unwrap();
+    let (start_ms, end_exclusive_ms) = partition.bounds();
+    let pin = seal_dataset(
+        dir.path(),
+        DatasetSpec {
+            partition,
+            data_class: DatasetClass::PublicHistorical,
+            availability_model: DatasetAvailability::RestReceipt,
+            start_ms,
+            end_exclusive_ms,
+            exclusions: vec![],
+        },
+        rows.into_iter().map(Ok),
+    )
+    .unwrap();
+    futures_lab::read_dataset(dir.path(), &pin).unwrap()
+}
+
+fn fold_costs(start: u64) -> futures_lab::ScreenCosts {
+    futures_lab::ScreenCosts {
+        source_ref: "fixture:fold-costs".into(),
+        available_at_ms: start - 1,
+        tick_size: "0.01".parse().unwrap(),
+        adverse_fraction: "0.0005".parse().unwrap(),
+        open_fee_rate: "0.00055".parse().unwrap(),
+        close_fee_rate: "0.00055".parse().unwrap(),
+    }
+}
+
+fn breakout_rows(start: u64, index: u64, received: u64, close: &str) -> Vec<DatasetRecord> {
+    let mut c = warmup_record(
+        start,
+        index * 2 + 1,
+        DatasetRecordKind::ContractCandle,
+        received,
+    );
+    let mut m = warmup_record(
+        start,
+        index * 2 + 2,
+        DatasetRecordKind::MarkCandle,
+        received,
+    );
+    for r in [&mut c, &mut m] {
+        r.payload["open"] = json!(close);
+        r.payload["high"] = json!(close);
+        r.payload["close"] = json!(close);
+    }
+    vec![c, m]
+}
+
+#[test]
+fn fold_candidates_seed_only_indicators_and_start_on_new_hour() {
+    use futures_lab::{PositionSide, TrendDisposition, create_selection_candidates};
+    let fold = SelectionFold::new(DatasetPartition::Validation1).unwrap();
+    let start = fold.window().start_ms;
+    let request = fold_request(&fold);
+    let cutoff = request.clock.archive_as_of_ms;
+    let prior = fold_dataset(
+        DatasetPartition::Preparation,
+        (0..21)
+            .flat_map(|i| {
+                let bar = start - (21 - i) * HOUR;
+                if i == 20 {
+                    breakout_rows(bar, i, cutoff, "104")
+                } else {
+                    vec![
+                        warmup_record(bar, i * 2 + 1, DatasetRecordKind::ContractCandle, cutoff),
+                        warmup_record(bar, i * 2 + 2, DatasetRecordKind::MarkCandle, cutoff),
+                    ]
+                }
+            })
+            .collect(),
+    );
+    let current = fold_dataset(
+        DatasetPartition::Validation1,
+        breakout_rows(start, 0, cutoff, "110"),
+    );
+    let costs = fold_costs(start);
+    let mut session =
+        create_selection_candidates(&fold, &current, Some((&prior, 21)), request.clone()).unwrap();
+    assert_eq!(&session.header().current.dataset, current.reference());
+    assert_eq!(
+        &session.header().warmup.as_ref().unwrap().dataset,
+        prior.reference()
+    );
+    assert_eq!(
+        session.header().warmup.as_ref().unwrap().request.clock,
+        request.clock
+    );
+    assert!(session.header().candidate_only);
+    assert!(!session.header().confirmation_eligible);
+    let report = session.observe(start, Some(&costs)).unwrap();
+    assert_eq!(report.timing, FoldEntryDecision::EligibleTimingOnly);
+    let row = report.archive.as_ref().unwrap();
+    assert_eq!(row.row.trend.as_ref().unwrap().consecutive_bars, 22);
+    assert_eq!(row.row.candidate.as_ref().unwrap().side, PositionSide::Long);
+    assert_eq!(
+        row.row.candidate.as_ref().unwrap().signal_effective_ms,
+        start + HOUR
+    );
+    assert_ne!(row.model_version, "F1-screen-archive-assumed-v1");
+    let mut fresh = create_selection_candidates(&fold, &current, None, request.clone()).unwrap();
+    assert_eq!(
+        fresh
+            .observe(start, Some(&costs))
+            .unwrap()
+            .archive
+            .unwrap()
+            .row
+            .trend
+            .unwrap()
+            .disposition,
+        TrendDisposition::Warmup
+    );
+    let mut delayed = request;
+    delayed.clock.contract_delay_ms = 100;
+    delayed.clock.decision_delay_ms = 100;
+    let mut gap =
+        create_selection_candidates(&fold, &current, Some((&prior, 21)), delayed).unwrap();
+    assert!(
+        gap.header()
+            .warmup
+            .as_ref()
+            .unwrap()
+            .bars
+            .last()
+            .unwrap()
+            .contract
+            .is_none()
+    );
+    let row = gap
+        .observe(start, Some(&costs))
+        .unwrap()
+        .archive
+        .unwrap()
+        .row;
+    assert_eq!(row.trend.unwrap().disposition, TrendDisposition::Gap);
+    assert!(row.candidate.is_none());
+}
+
+#[test]
+fn fold_candidates_block_embargo_and_never_decode_boundary_bar() {
+    use futures_lab::{TrendDisposition, create_selection_candidates};
+    let fold = SelectionFold::new(DatasetPartition::Validation1).unwrap();
+    let w = fold.window();
+    let request = fold_request(&fold);
+    let cutoff = request.clock.archive_as_of_ms;
+    let embargo_close = w.end_exclusive_ms - WEEK;
+    let mut records: Vec<_> = (0..21)
+        .flat_map(|i| {
+            let bar = embargo_close - (22 - i) * HOUR;
+            vec![
+                warmup_record(bar, i * 2 + 1, DatasetRecordKind::ContractCandle, cutoff),
+                warmup_record(bar, i * 2 + 2, DatasetRecordKind::MarkCandle, cutoff),
+            ]
+        })
+        .collect();
+    records.extend(breakout_rows(embargo_close - HOUR, 21, cutoff, "104"));
+    let mut boundary = warmup_record(
+        w.end_exclusive_ms - HOUR,
+        99,
+        DatasetRecordKind::ContractCandle,
+        cutoff,
+    );
+    boundary.payload = json!({"invalid":"not available inside fold"});
+    records.push(boundary);
+    let dataset = fold_dataset(DatasetPartition::Validation1, records);
+    let costs = fold_costs(w.start_ms);
+    let mut session = create_selection_candidates(&fold, &dataset, None, request).unwrap();
+    for start in (w.start_ms..w.end_exclusive_ms).step_by(HOUR as usize) {
+        let result = session.observe(start, Some(&costs)).unwrap();
+        if start + HOUR == embargo_close {
+            assert_eq!(result.timing, FoldEntryDecision::Embargo);
+            let row = result.archive.unwrap().row;
+            assert_eq!(
+                row.trend.as_ref().unwrap().disposition,
+                TrendDisposition::ExposureBlocked
+            );
+            assert!(row.trend.as_ref().unwrap().breakout.is_some());
+            assert!(row.trend.as_ref().unwrap().candidate.is_none());
+            assert!(row.candidate.is_none());
+        } else if start + HOUR == w.end_exclusive_ms {
+            assert_eq!(result.timing, FoldEntryDecision::OutsideFold);
+            assert!(result.archive.is_none());
+        }
+    }
+    assert!(session.observe(w.end_exclusive_ms, Some(&costs)).is_err());
+}
+
+#[test]
+fn fold_candidate_runner_requires_the_registered_full_window_and_latches_bad_order() {
+    use futures_lab::create_selection_candidates;
+    let fold = SelectionFold::new(DatasetPartition::Validation1).unwrap();
+    let start = fold.window().start_ms;
+    let request = fold_request(&fold);
+    let current = fold_dataset(
+        DatasetPartition::Validation1,
+        breakout_rows(start, 0, request.clock.archive_as_of_ms, "110"),
+    );
+    let prior_fold = SelectionFold::new(DatasetPartition::Preparation).unwrap();
+    assert!(matches!(
+        create_selection_candidates(&prior_fold, &current, None, fold_request(&prior_fold)),
+        Err(Error::ValidationFoldMismatch)
+    ));
+    assert!(matches!(
+        create_selection_candidates(&fold, &current, Some((&current, 21)), request.clone()),
+        Err(Error::ValidationFoldMismatch)
+    ));
+    let mut shifted = request.clone();
+    shifted.start_ms += HOUR;
+    assert!(matches!(
+        create_selection_candidates(&fold, &current, None, shifted),
+        Err(Error::ValidationFoldMismatch)
+    ));
+    let mut session = create_selection_candidates(&fold, &current, None, request).unwrap();
+    assert!(session.observe(start + HOUR, None).is_err());
+    assert!(session.observe(start, None).is_err());
+}
+
+#[test]
+fn fold_candidate_prefix_is_independent_of_future_suffix_and_expired_entries() {
+    use futures_lab::create_selection_candidates;
+    let fold = SelectionFold::new(DatasetPartition::Validation1).unwrap();
+    let w = fold.window();
+    let mut request = fold_request(&fold);
+    let cutoff = request.clock.archive_as_of_ms;
+    let mut first = breakout_rows(w.start_ms, 0, cutoff, "110");
+    let mut second = first.clone();
+    first.extend(breakout_rows(w.start_ms + HOUR, 1, cutoff, "120"));
+    second.extend(breakout_rows(w.start_ms + HOUR, 1, cutoff, "105"));
+    let a = fold_dataset(DatasetPartition::Validation1, first);
+    let b = fold_dataset(DatasetPartition::Validation1, second);
+    let mut s1 = create_selection_candidates(&fold, &a, None, request.clone()).unwrap();
+    let mut s2 = create_selection_candidates(&fold, &b, None, request.clone()).unwrap();
+    assert_ne!(s1.header().current.dataset, s2.header().current.dataset);
+    let r1 = s1.observe(w.start_ms, None).unwrap();
+    let r2 = s2.observe(w.start_ms, None).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&r1).unwrap(),
+        serde_json::to_vec(&r2).unwrap()
+    );
+    assert_ne!(
+        serde_json::to_vec(&s1.observe(w.start_ms + HOUR, None).unwrap()).unwrap(),
+        serde_json::to_vec(&s2.observe(w.start_ms + HOUR, None).unwrap()).unwrap()
+    );
+    request.clock.decision_delay_ms = DELAY;
+    let mut expired = create_selection_candidates(&fold, &a, None, request).unwrap();
+    let r = expired.observe(w.start_ms, None).unwrap();
+    assert_eq!(r.timing, FoldEntryDecision::Expired);
+    assert_eq!(
+        r.archive.unwrap().row.exposure,
+        futures_lab::TrendExposure::Unknown
+    );
+}
