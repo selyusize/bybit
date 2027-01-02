@@ -109,6 +109,21 @@ impl SelectionFold {
         reference.validate()
     }
 
+    pub(crate) fn require_warmup_dataset(&self, reference: &DatasetRef) -> Result<(), Error> {
+        if reference.partition == DatasetPartition::SealedControl {
+            return Err(Error::DatasetSealed);
+        }
+        let predecessor = match self.window.partition {
+            DatasetPartition::Validation1 => DatasetPartition::Preparation,
+            DatasetPartition::Validation2 => DatasetPartition::Validation1,
+            _ => return Err(Error::ValidationFoldMismatch),
+        };
+        if reference.partition != predecessor {
+            return Err(Error::ValidationFoldMismatch);
+        }
+        reference.validate()
+    }
+
     pub fn assess_entry(&self, timing: FoldEntryTiming) -> Result<FoldEntryDecision, Error> {
         if timing.signal_close_ms == 0
             || !timing.signal_close_ms.is_multiple_of(HOUR_MS)

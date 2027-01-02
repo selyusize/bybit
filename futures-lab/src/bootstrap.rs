@@ -170,6 +170,17 @@ pub fn read_selection_fold(
     read_dataset(root, reference)
 }
 
+pub fn read_selection_warmup(
+    root: &std::path::Path,
+    fold: &crate::SelectionFold,
+    reference: &crate::DatasetRef,
+    request: &crate::FoldWarmupRequest,
+) -> Result<crate::FoldWarmup, Error> {
+    fold.require_warmup_dataset(reference)?;
+    let dataset = read_dataset(root, reference)?;
+    crate::simulation::entity::screen::warmup(fold, &dataset, request)
+}
+
 pub fn replay_dataset(
     dataset: &crate::VerifiedDataset,
     checkpoint: Option<&crate::ReplayCheckpoint>,

@@ -182,3 +182,8 @@ pub use simulation::entity::validation::{
     FoldEntryDecision, FoldEntryTiming, FoldExitTiming, FoldOutcomeDecision, FoldOutcomeTiming,
     FoldTimestamp, FoldWindow, SelectionFold,
 };
+
+pub use bootstrap::read_selection_warmup;
+pub use simulation::entity::screen::{
+    FoldWarmup, FoldWarmupBar, FoldWarmupEvidence, FoldWarmupRequest,
+};

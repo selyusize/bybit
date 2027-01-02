@@ -284,3 +284,272 @@ fn partially_reconciled_exit_does_not_make_an_outcome() {
         FoldOutcomeDecision::ExcludedCrossesBoundary
     );
 }
+
+fn warmup_request(start: u64) -> futures_lab::FoldWarmupRequest {
+    futures_lab::FoldWarmupRequest {
+        symbol: "ETHUSDT".into(),
+        hours: 21,
+        clock: futures_lab::ScreenArchiveClock {
+            scenario_id: "fixture:warmup".into(),
+            registered_at_ms: start - 22 * HOUR,
+            archive_as_of_ms: start + HOUR,
+            contract_delay_ms: 100,
+            mark_delay_ms: 0,
+            decision_delay_ms: 100,
+        },
+        run_as_of_ms: start + HOUR,
+    }
+}
+
+fn warmup_record(
+    start: u64,
+    sequence: u64,
+    kind: DatasetRecordKind,
+    received: u64,
+) -> DatasetRecord {
+    let payload = if kind == DatasetRecordKind::ContractCandle {
+        json!({"open":"100","high":"101","low":"99","close":"100","volume_base":"5","turnover_quote":"500","unrelated":"not projected"})
+    } else {
+        json!({"open":"100","high":"101","low":"99","close":"100"})
+    };
+    DatasetRecord {
+        source_ref: "fixture:warmup".into(),
+        source_sha256: "b".repeat(64),
+        sequence,
+        symbol: "ETHUSDT".into(),
+        kind,
+        start_ms: start,
+        effective_at_ms: start + HOUR,
+        available_at_ms: received,
+        payload,
+    }
+}
+
+#[test]
+fn warmup_scope_rejects_non_predecessors_before_io() {
+    use futures_lab::read_selection_warmup;
+    let root = tempfile::tempdir().unwrap();
+    let fold = SelectionFold::new(DatasetPartition::Validation2).unwrap();
+    let request = warmup_request(fold.window().start_ms);
+    for partition in [DatasetPartition::Preparation, DatasetPartition::Validation2] {
+        let pin = DatasetRef {
+            partition,
+            manifest_sha256: "a".repeat(64),
+        };
+        assert!(matches!(
+            read_selection_warmup(root.path(), &fold, &pin, &request),
+            Err(Error::ValidationFoldMismatch)
+        ));
+    }
+    let pin = DatasetRef {
+        partition: DatasetPartition::SealedControl,
+        manifest_sha256: "a".repeat(64),
+    };
+    assert!(matches!(
+        read_selection_warmup(root.path(), &fold, &pin, &request),
+        Err(Error::DatasetSealed)
+    ));
+    let prep = SelectionFold::new(DatasetPartition::Preparation).unwrap();
+    let pin = DatasetRef {
+        partition: DatasetPartition::Preparation,
+        manifest_sha256: "a".repeat(64),
+    };
+    assert!(matches!(
+        read_selection_warmup(
+            root.path(),
+            &prep,
+            &pin,
+            &warmup_request(prep.window().start_ms)
+        ),
+        Err(Error::ValidationFoldMismatch)
+    ));
+}
+
+#[test]
+fn warmup_projects_only_causal_preceding_bars_with_receipt_evidence() {
+    use futures_lab::{ScreenArchiveUnknown, read_selection_warmup};
+    let root = tempfile::tempdir().unwrap();
+    let fold = SelectionFold::new(DatasetPartition::Validation1).unwrap();
+    let start = fold.window().start_ms;
+    let partition = DatasetPartition::Preparation;
+    std::fs::create_dir(root.path().join(partition.path_name())).unwrap();
+    let mut records = Vec::new();
+    let received = start + 500;
+    for i in 1..=22 {
+        let bar = start - i * HOUR;
+        if i != 3 {
+            records.push(warmup_record(
+                bar,
+                i * 3,
+                DatasetRecordKind::ContractCandle,
+                if i == 4 { start + HOUR + 1 } else { received },
+            ));
+        }
+        records.push(warmup_record(
+            bar,
+            i * 3 + 1,
+            DatasetRecordKind::MarkCandle,
+            received,
+        ));
+    }
+    records.push(warmup_record(
+        start - 2 * HOUR,
+        100,
+        DatasetRecordKind::ContractCandle,
+        received,
+    ));
+    let pin = seal_dataset(
+        root.path(),
+        DatasetSpec {
+            partition,
+            data_class: DatasetClass::PublicHistorical,
+            availability_model: DatasetAvailability::RestReceipt,
+            start_ms: start - 22 * HOUR,
+            end_exclusive_ms: start,
+            exclusions: vec![],
+        },
+        records.into_iter().map(Ok),
+    )
+    .unwrap();
+    let request = warmup_request(start);
+    let warmup = read_selection_warmup(root.path(), &fold, &pin, &request).unwrap();
+    assert_eq!(warmup.dataset, pin);
+    assert_eq!(warmup.bars.len(), 21);
+    assert_eq!(warmup.bars[0].start_ms, start - 21 * HOUR);
+    assert_eq!(warmup.bars[20].end_exclusive_ms, start);
+    assert_eq!(
+        warmup.bars[20].contract_unknown,
+        Some(ScreenArchiveUnknown::ModeledUnavailable)
+    );
+    assert!(warmup.bars[20].contract.is_none());
+    assert_eq!(
+        warmup.bars[20]
+            .mark
+            .as_ref()
+            .unwrap()
+            .candle
+            .available_at_ms,
+        start
+    );
+    let prior = warmup.bars[19].contract.as_ref().unwrap();
+    assert_eq!(prior.candle.available_at_ms, start - HOUR + 100);
+    assert_eq!(prior.original_available_at_ms, received);
+    assert_eq!(prior.equivalent_records, 2);
+    assert_eq!(
+        warmup.bars[18].contract_unknown,
+        Some(ScreenArchiveUnknown::MissingFromSnapshot)
+    );
+    assert_eq!(
+        warmup.bars[17].contract_unknown,
+        Some(ScreenArchiveUnknown::MissingFromSnapshot)
+    );
+    assert!(!warmup.confirmation_eligible);
+    let value = serde_json::to_string(&warmup).unwrap();
+    assert!(!value.contains("unrelated"));
+    assert!(!value.contains("candidate"));
+    let mut invalid = request;
+    invalid.hours = 20;
+    assert!(read_selection_warmup(root.path(), &fold, &pin, &invalid).is_err());
+}
+
+#[test]
+fn warmup_preserves_exclusions_and_missing_coverage() {
+    use futures_lab::{DatasetRange, ScreenArchiveUnknown, read_selection_warmup};
+    let root = tempfile::tempdir().unwrap();
+    let fold = SelectionFold::new(DatasetPartition::Validation2).unwrap();
+    let start = fold.window().start_ms;
+    let partition = DatasetPartition::Validation1;
+    std::fs::create_dir(root.path().join(partition.path_name())).unwrap();
+    let pin = seal_dataset(
+        root.path(),
+        DatasetSpec {
+            partition,
+            data_class: DatasetClass::PublicHistorical,
+            availability_model: DatasetAvailability::RestReceipt,
+            start_ms: start - 4 * HOUR,
+            end_exclusive_ms: start,
+            exclusions: vec![DatasetRange {
+                start_ms: start - 3 * HOUR,
+                end_exclusive_ms: start - 2 * HOUR,
+            }],
+        },
+        [Ok(warmup_record(
+            start - 2 * HOUR,
+            1,
+            DatasetRecordKind::ContractCandle,
+            start,
+        ))],
+    )
+    .unwrap();
+    let mut request = warmup_request(start);
+    request.clock.contract_delay_ms = 0;
+    request.clock.decision_delay_ms = 0;
+    let result = read_selection_warmup(root.path(), &fold, &pin, &request).unwrap();
+    assert_eq!(
+        result.bars[0].contract_unknown,
+        Some(ScreenArchiveUnknown::MissingFromSnapshot)
+    );
+    assert_eq!(
+        result.bars[18].contract_unknown,
+        Some(ScreenArchiveUnknown::Excluded)
+    );
+    assert_eq!(
+        result.bars[18].mark_unknown,
+        Some(ScreenArchiveUnknown::Excluded)
+    );
+    assert!(result.bars[19].contract.is_some());
+    assert_eq!(
+        result.bars[19].mark_unknown,
+        Some(ScreenArchiveUnknown::MissingFromSnapshot)
+    );
+    request.hours = 742;
+    assert!(read_selection_warmup(root.path(), &fold, &pin, &request).is_err());
+    request.hours = 21;
+    let mut wrong_pin = pin;
+    wrong_pin.manifest_sha256 = "c".repeat(64);
+    assert!(read_selection_warmup(root.path(), &fold, &wrong_pin, &request).is_err());
+}
+
+#[test]
+fn warmup_rejects_conflicting_causal_bars_but_not_unavailable_payload() {
+    use futures_lab::read_selection_warmup;
+    let root = tempfile::tempdir().unwrap();
+    let fold = SelectionFold::new(DatasetPartition::Validation1).unwrap();
+    let start = fold.window().start_ms;
+    let partition = DatasetPartition::Preparation;
+    std::fs::create_dir(root.path().join(partition.path_name())).unwrap();
+    let a = warmup_record(
+        start - 2 * HOUR,
+        1,
+        DatasetRecordKind::ContractCandle,
+        start,
+    );
+    let mut b = a.clone();
+    b.sequence = 2;
+    b.payload["close"] = json!("99");
+    let mut late = warmup_record(start - HOUR, 3, DatasetRecordKind::ContractCandle, start);
+    late.payload = json!({"bad":"not a candle"});
+    let spec = DatasetSpec {
+        partition,
+        data_class: DatasetClass::PublicHistorical,
+        availability_model: DatasetAvailability::RestReceipt,
+        start_ms: start - 21 * HOUR,
+        end_exclusive_ms: start,
+        exclusions: vec![],
+    };
+    let pin = seal_dataset(
+        root.path(),
+        spec.clone(),
+        [Ok(a.clone()), Ok(b), Ok(late.clone())],
+    )
+    .unwrap();
+    let request = warmup_request(start);
+    assert!(matches!(
+        read_selection_warmup(root.path(), &fold, &pin, &request),
+        Err(Error::InvalidScreen)
+    ));
+    let pin = seal_dataset(root.path(), spec, [Ok(a), Ok(late)]).unwrap();
+    let result = read_selection_warmup(root.path(), &fold, &pin, &request).unwrap();
+    assert!(result.bars[20].contract.is_none());
+    assert!(result.bars[19].contract.is_some());
+}

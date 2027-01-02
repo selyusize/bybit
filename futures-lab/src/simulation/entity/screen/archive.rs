@@ -138,7 +138,7 @@ pub(crate) struct ArchiveState<'a> {
     next_start_ms: u64,
 }
 
-fn unknown(reason: ScreenArchiveUnknown) -> Projection {
+pub(super) fn unknown(reason: ScreenArchiveUnknown) -> Projection {
     Projection {
         candle: None,
         source: None,
@@ -186,7 +186,7 @@ fn key(record: &DatasetRecord) -> (u64, &str, u64, &str) {
     )
 }
 
-fn project(
+pub(super) fn project(
     records: Option<&[&DatasetRecord]>,
     kind: CandleKind,
     modeled_available_at_ms: u64,
