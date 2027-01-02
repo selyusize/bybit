@@ -103,7 +103,10 @@ pub(crate) struct ArchivePositionState<'a> {
     outcome: ArchiveOutcomeState,
 }
 
-fn flat_capital(account: &ScreenArchiveAccountScenario, decision: u64) -> ScreenSizingCapital {
+pub(super) fn flat_capital(
+    account: &ScreenArchiveAccountScenario,
+    decision: u64,
+) -> ScreenSizingCapital {
     let day_start = decision / DAY_MS * DAY_MS;
     ScreenSizingCapital {
         source_ref: account.source_ref.clone(),
@@ -117,7 +120,7 @@ fn flat_capital(account: &ScreenArchiveAccountScenario, decision: u64) -> Screen
     }
 }
 
-fn open_geometry(
+pub(super) fn open_geometry(
     size: &ScreenSizingReport,
     entry: &super::ScreenEntryReport,
 ) -> Result<ScreenOpenPosition, Error> {

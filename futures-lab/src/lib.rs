@@ -190,3 +190,8 @@ pub use simulation::entity::screen::{
 
 pub use bootstrap::{FoldCandidateSession, create_selection_candidates};
 pub use simulation::entity::screen::{FoldCandidateHeader, FoldCandidateObservation};
+
+pub use bootstrap::{FoldOpeningSession, create_selection_opening};
+pub use simulation::entity::screen::{
+    FoldOpeningObservation, FoldOpeningPhase, FoldOpeningResolution, FoldOpeningScenario,
+};

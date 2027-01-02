@@ -1022,6 +1022,77 @@ pub fn create_selection_candidates<'a>(
     })
 }
 
+pub struct FoldOpeningSession<'a> {
+    state: crate::simulation::entity::screen::FoldOpeningState<'a>,
+    failed: bool,
+}
+
+impl FoldOpeningSession<'_> {
+    pub fn source_header(&self) -> &crate::FoldCandidateHeader {
+        self.state.source_header()
+    }
+
+    pub fn scenario(&self) -> &crate::FoldOpeningScenario {
+        self.state.scenario()
+    }
+
+    pub fn phase(&self) -> crate::FoldOpeningPhase {
+        self.state.phase()
+    }
+
+    pub fn position(&self) -> Option<&crate::ScreenOpenPosition> {
+        self.state.position()
+    }
+
+    pub fn observe(
+        &mut self,
+        expected_start_ms: u64,
+    ) -> Result<crate::FoldOpeningObservation, Error> {
+        use crate::simulation::command::observe_fold_opening::{Command, Handler};
+        if self.failed {
+            return Err(Error::InvalidScreen);
+        }
+        let result = Handler.handle(Command {
+            state: &mut self.state,
+            expected_start_ms,
+        });
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    pub fn resolve(&mut self, as_of_ms: u64) -> Result<crate::FoldOpeningResolution, Error> {
+        use crate::simulation::command::resolve_fold_opening::{Command, Handler};
+        if self.failed {
+            return Err(Error::InvalidScreen);
+        }
+        let result = Handler.handle(Command {
+            state: &mut self.state,
+            as_of_ms,
+        });
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+pub fn create_selection_opening<'a>(
+    fold: &crate::SelectionFold,
+    current: &'a crate::VerifiedDataset,
+    previous: Option<(&crate::VerifiedDataset, u16)>,
+    request: crate::ScreenArchiveRequest,
+    scenario: crate::FoldOpeningScenario,
+) -> Result<FoldOpeningSession<'a>, Error> {
+    Ok(FoldOpeningSession {
+        state: crate::simulation::entity::screen::FoldOpeningState::new(
+            fold, current, previous, request, scenario,
+        )?,
+        failed: false,
+    })
+}
+
 pub struct ScreenArchiveEntrySession<'a> {
     state: crate::simulation::entity::screen::ArchiveEntryState<'a>,
     failed: bool,

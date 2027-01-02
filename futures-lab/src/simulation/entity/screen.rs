@@ -96,3 +96,10 @@ mod selection;
 
 pub(crate) use selection::FoldCandidateState;
 pub use selection::{FoldCandidateHeader, FoldCandidateObservation};
+
+mod opening;
+
+pub(crate) use opening::FoldOpeningState;
+pub use opening::{
+    FoldOpeningObservation, FoldOpeningPhase, FoldOpeningResolution, FoldOpeningScenario,
+};

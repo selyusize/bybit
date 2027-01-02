@@ -3297,3 +3297,307 @@ fn financial_outcome_preserves_the_first_action_and_waits_for_the_funding_window
     assert!(last.f1.paths[0].conditional_pnl.is_some());
     assert!(!last.confirmation_eligible);
 }
+
+fn fold_fixture() -> (
+    futures_lab::SelectionFold,
+    futures_lab::VerifiedDataset,
+    futures_lab::ScreenArchiveRequest,
+    futures_lab::FoldOpeningScenario,
+) {
+    fold_fixture_for(futures_lab::DatasetPartition::Validation1)
+}
+
+fn fold_fixture_for(
+    partition: futures_lab::DatasetPartition,
+) -> (
+    futures_lab::SelectionFold,
+    futures_lab::VerifiedDataset,
+    futures_lab::ScreenArchiveRequest,
+    futures_lab::FoldOpeningScenario,
+) {
+    use futures_lab::{
+        DatasetClass, DatasetRecord, DatasetRecordKind, DatasetSpec, ScreenArchiveClock,
+        ScreenArchiveRequest, SelectionFold, read_dataset, seal_dataset,
+    };
+    let fold = SelectionFold::new(partition).unwrap();
+    let w = fold.window();
+    let start = w.start_ms;
+    let cutoff = w.end_exclusive_ms + HOUR;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(w.partition.path_name())).unwrap();
+    let mut rows = Vec::new();
+    for i in 0..24 {
+        let (h, l, close) = match i {
+            20 => ("105", "100", "104"),
+            21 => ("109", "104", "108"),
+            22 => ("113", "108", "112"),
+            _ => ("101", "99", "100"),
+        };
+        for mark in [false, true] {
+            let payload = if mark {
+                serde_json::json!({"open":close,"high":h,"low":l,"close":close})
+            } else {
+                serde_json::json!({"open":close,"high":h,"low":l,"close":close,"volume_base":"1","turnover_quote":"100"})
+            };
+            rows.push(Ok(DatasetRecord {
+                source_ref: format!("fixture:fold-opening-{i}-{mark}"),
+                source_sha256: "b".repeat(64),
+                sequence: i * 2 + u64::from(mark) + 1,
+                symbol: "ETHUSDT".into(),
+                kind: if mark {
+                    DatasetRecordKind::MarkCandle
+                } else {
+                    DatasetRecordKind::ContractCandle
+                },
+                start_ms: start + i * HOUR,
+                effective_at_ms: start + (i + 1) * HOUR,
+                available_at_ms: cutoff,
+                payload,
+            }));
+        }
+    }
+    let pin = seal_dataset(
+        dir.path(),
+        DatasetSpec {
+            partition: w.partition,
+            data_class: DatasetClass::PublicHistorical,
+            availability_model: DatasetAvailability::RestReceipt,
+            start_ms: start,
+            end_exclusive_ms: w.end_exclusive_ms,
+            exclusions: vec![],
+        },
+        rows,
+    )
+    .unwrap();
+    let data = read_dataset(dir.path(), &pin).unwrap();
+    let request = ScreenArchiveRequest {
+        symbol: "ETHUSDT".into(),
+        start_ms: start,
+        end_exclusive_ms: w.end_exclusive_ms,
+        latency: ScreenLatency::Ms250,
+        clock: ScreenArchiveClock {
+            scenario_id: "fixture:fold-opening-clock".into(),
+            registered_at_ms: cutoff,
+            archive_as_of_ms: cutoff,
+            contract_delay_ms: 100,
+            mark_delay_ms: 150,
+            decision_delay_ms: 150,
+        },
+        run_as_of_ms: cutoff,
+    };
+    let mut cost = costs();
+    cost.available_at_ms = start - 1;
+    let mut instrument = spec();
+    instrument.effective_from_ms = start - 1;
+    instrument.available_at_ms = start - 1;
+    instrument.effective_until_ms = start + 30 * 24 * HOUR;
+    instrument.value.launch_time_ms = start - 1000;
+    let scenario = futures_lab::FoldOpeningScenario {
+        entry: ScreenEntryScenario {
+            source_ref: "fixture:fold-opening-entry".into(),
+            registered_at_ms: cutoff,
+            price_model: ScreenEntryPriceModel::ReferenceProxy,
+        },
+        account: futures_lab::ScreenArchiveAccountScenario {
+            source_ref: "fixture:fold-opening-account".into(),
+            registered_at_ms: cutoff,
+            initial_balance: d("100"),
+        },
+        costs: Some(cost),
+        spec: Some(instrument),
+        fees: vec![fold_version(
+            start,
+            FeeRates {
+                maker_rate: d("0"),
+                taker_rate: d("0.00055"),
+            },
+        )],
+        tiers: vec![fold_version(
+            start,
+            RiskSchedule {
+                tiers: vec![tier(1, "1000000", "0.5", "50", "0")],
+            },
+        )],
+        intervals: vec![fold_version(
+            start,
+            FundingInterval {
+                minutes: 480,
+                anchor_ms: start,
+            },
+        )],
+    };
+    (fold, data, request, scenario)
+}
+
+fn fold_version<T>(start: u64, value: T) -> TermVersion<T> {
+    let mut v = version(value);
+    v.effective_from_ms = start - 1;
+    v.available_at_ms = start - 1;
+    v.effective_until_ms = start + 30 * 24 * HOUR;
+    v
+}
+
+fn fold_opening_warmup(
+    session: &mut futures_lab::FoldOpeningSession<'_>,
+    start: u64,
+) -> futures_lab::FoldOpeningObservation {
+    let mut last = None;
+    for i in 0..21 {
+        last = Some(session.observe(start + i * HOUR).unwrap());
+    }
+    last.unwrap()
+}
+
+#[test]
+fn fold_opening_lifecycle_freezes_private_size_and_blocks_add_on() {
+    use futures_lab::{
+        FoldOpeningPhase, FoldOutcomeDecision, ScreenEntryOutcome, create_selection_opening,
+    };
+    let (fold, data, request, scenario) = fold_fixture();
+    let start = fold.window().start_ms;
+    let signal = start + 21 * HOUR;
+    let mut session = create_selection_opening(&fold, &data, None, request, scenario).unwrap();
+    assert!(!session.source_header().all_eligible_hours_assume_flat);
+    assert_eq!(
+        session.source_header().model_version,
+        "F1-fold-opening-source-v1"
+    );
+    assert_eq!(session.phase(), FoldOpeningPhase::Flat);
+    assert_eq!(session.scenario().account.initial_balance, d("100"));
+    assert_eq!(session.source_header().current.dataset, *data.reference());
+    let mut row = fold_opening_warmup(&mut session, start);
+    assert_eq!(row.phase, FoldOpeningPhase::Pending);
+    let sizing = row.sizing.as_mut().unwrap();
+    assert_eq!(sizing.selected.as_ref().unwrap().quantity, d("0.05"));
+    sizing.selected.as_mut().unwrap().quantity = d("10");
+    row.candidate
+        .archive
+        .as_mut()
+        .unwrap()
+        .row
+        .candidate
+        .as_mut()
+        .unwrap()
+        .stop = d("1");
+    assert_eq!(
+        session.resolve(signal + 399).unwrap().phase,
+        FoldOpeningPhase::Pending
+    );
+    assert!(session.position().is_none());
+    let open = session.resolve(signal + 400).unwrap();
+    assert_eq!(open.entry.outcome, ScreenEntryOutcome::Conditional);
+    assert_eq!(open.phase, FoldOpeningPhase::OpenUnresolved);
+    assert_eq!(
+        open.outcome_timing,
+        Some(FoldOutcomeDecision::ExcludedUnresolved)
+    );
+    assert!(!open.confirmation_eligible);
+    let p = open.position.unwrap();
+    assert_eq!(p.quantity, d("0.05"));
+    assert_eq!(p.entry_price, d("104.06"));
+    assert_eq!(p.stop, d("99.7"));
+    assert_eq!(p.first_fill_effective_ms, signal + 400);
+    let next = session.observe(signal).unwrap();
+    assert_eq!(next.phase, FoldOpeningPhase::OpenUnresolved);
+    assert!(next.sizing.is_none());
+    let row = next.candidate.archive.unwrap().row;
+    assert!(row.trend.unwrap().breakout.is_some());
+    assert!(row.candidate.is_none());
+    assert_eq!(session.position().unwrap().quantity, d("0.05"));
+    assert!(session.resolve(signal + HOUR + 150).is_err());
+    assert_eq!(session.position().unwrap().quantity, d("0.05"));
+}
+
+#[test]
+fn fold_opening_expiry_requires_a_new_current_hour() {
+    use futures_lab::{FoldOpeningPhase, ScreenEntryOutcome, create_selection_opening};
+    let (fold, data, request, scenario) = fold_fixture();
+    let start = fold.window().start_ms;
+    let signal = start + 21 * HOUR;
+    let mut session = create_selection_opening(&fold, &data, None, request, scenario).unwrap();
+    assert_eq!(
+        fold_opening_warmup(&mut session, start).phase,
+        FoldOpeningPhase::Pending
+    );
+    let expired = session.resolve(signal + 2000).unwrap();
+    assert_eq!(expired.phase, FoldOpeningPhase::Flat);
+    assert_eq!(expired.entry.outcome, ScreenEntryOutcome::Unknown);
+    assert!(expired.position.is_none());
+    assert!(expired.outcome_timing.is_none());
+    let next = session.observe(signal).unwrap();
+    assert_eq!(next.phase, FoldOpeningPhase::Pending);
+    assert_eq!(
+        next.candidate
+            .archive
+            .unwrap()
+            .row
+            .candidate
+            .unwrap()
+            .signal_effective_ms,
+        signal + HOUR
+    );
+}
+
+#[test]
+fn fold_opening_cannot_advance_pending_and_missing_terms_keep_flat() {
+    use futures_lab::{FoldOpeningPhase, create_selection_opening};
+    let (fold, data, request, scenario) = fold_fixture();
+    let start = fold.window().start_ms;
+    let signal = start + 21 * HOUR;
+    let mut pending =
+        create_selection_opening(&fold, &data, None, request.clone(), scenario.clone()).unwrap();
+    assert_eq!(
+        fold_opening_warmup(&mut pending, start).phase,
+        FoldOpeningPhase::Pending
+    );
+    assert!(pending.observe(signal).is_err());
+    assert!(pending.resolve(signal + 400).is_err());
+    assert_eq!(pending.phase(), FoldOpeningPhase::Pending);
+    let mut missing = scenario;
+    missing.spec = None;
+    let mut flat = create_selection_opening(&fold, &data, None, request, missing).unwrap();
+    let row = fold_opening_warmup(&mut flat, start);
+    assert_eq!(row.phase, FoldOpeningPhase::Flat);
+    assert_eq!(
+        row.sizing.unwrap().disposition,
+        ScreenSizingDisposition::Unknown
+    );
+    assert!(flat.position().is_none());
+    assert!(flat.resolve(signal + 400).is_err());
+}
+
+#[test]
+fn fold_opening_pre_margin_model_history_is_not_treated_as_feasible() {
+    use futures_lab::{DatasetPartition, FoldOpeningPhase, create_selection_opening};
+    let (fold, data, request, scenario) = fold_fixture_for(DatasetPartition::Preparation);
+    let start = fold.window().start_ms;
+    let mut session = create_selection_opening(&fold, &data, None, request, scenario).unwrap();
+    let row = fold_opening_warmup(&mut session, start);
+    assert_eq!(row.phase, FoldOpeningPhase::Flat);
+    assert_eq!(
+        row.sizing.unwrap().unknown,
+        Some(ScreenSizingUnknown::UnsupportedMarginModel)
+    );
+    assert!(session.position().is_none());
+}
+
+#[test]
+fn fold_opening_does_not_resolve_on_or_after_right_boundary() {
+    use futures_lab::{Error, FoldOpeningPhase, create_selection_opening};
+    let (fold, data, request, scenario) = fold_fixture();
+    let start = fold.window().start_ms;
+    let signal = start + 21 * HOUR;
+    let end = fold.window().end_exclusive_ms;
+    let mut session = create_selection_opening(&fold, &data, None, request, scenario).unwrap();
+    assert_eq!(
+        fold_opening_warmup(&mut session, start).phase,
+        FoldOpeningPhase::Pending
+    );
+    assert!(matches!(
+        session.resolve(end),
+        Err(Error::InvalidValidationTiming)
+    ));
+    assert_eq!(session.phase(), FoldOpeningPhase::Pending);
+    assert!(session.position().is_none());
+    assert!(session.resolve(signal + 400).is_err());
+}

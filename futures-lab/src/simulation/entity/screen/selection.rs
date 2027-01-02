@@ -1,6 +1,6 @@
 use super::{
     ArchiveState, FoldWarmup, FoldWarmupRequest, ScreenArchiveHeader, ScreenArchiveInput,
-    ScreenArchiveReport, ScreenArchiveRequest, ScreenCosts, warmup,
+    ScreenArchiveReport, ScreenArchiveRequest, ScreenCosts, ScreenEntryScenario, warmup,
 };
 use crate::{
     Error,
@@ -34,6 +34,19 @@ pub struct FoldCandidateObservation {
     pub timing: FoldEntryDecision,
     pub archive: Option<ScreenArchiveReport>,
     pub confirmation_eligible: bool,
+}
+
+impl FoldCandidateObservation {
+    pub(super) fn isolated(mut self) -> Self {
+        if let Some(row) = &mut self.archive {
+            row.model_version = "F1-fold-candidate-source-v1";
+            row.row.model_version = "F1-fold-candidate-assumed-v1";
+            if let Some(trend) = &mut row.row.trend {
+                trend.model_version = "F1-001-trend-fold-assumed-v1";
+            }
+        }
+        self
+    }
 }
 
 pub(crate) struct FoldCandidateState<'a> {
@@ -98,10 +111,31 @@ impl<'a> FoldCandidateState<'a> {
         &self.header
     }
 
+    pub(super) fn register_entry_scenario(&mut self, scenario: ScreenEntryScenario) {
+        self.archive.register_entry_scenario(scenario.clone());
+        self.header.current.entry_scenario = Some(scenario);
+        self.header.model_version = "F1-fold-opening-source-v1";
+        self.header.all_eligible_hours_assume_flat = false;
+    }
+
+    pub(super) fn archive_header(&self) -> &ScreenArchiveHeader {
+        self.archive.header()
+    }
+
     pub(crate) fn observe(
         &mut self,
         start: u64,
         costs: Option<&ScreenCosts>,
+    ) -> Result<FoldCandidateObservation, Error> {
+        self.observe_internal(start, costs, TrendExposure::Flat)
+            .map(FoldCandidateObservation::isolated)
+    }
+
+    pub(super) fn observe_internal(
+        &mut self,
+        start: u64,
+        costs: Option<&ScreenCosts>,
+        exposure: TrendExposure,
     ) -> Result<FoldCandidateObservation, Error> {
         if start != self.next_start_ms || start >= self.header.window.end_exclusive_ms {
             return Err(Error::InvalidValidationTiming);
@@ -118,11 +152,11 @@ impl<'a> FoldCandidateState<'a> {
             None
         } else {
             let exposure = if timing == FoldEntryDecision::EligibleTimingOnly {
-                TrendExposure::Flat
+                exposure
             } else {
                 TrendExposure::Unknown
             };
-            let mut row = self.archive.observe(ScreenArchiveInput {
+            let row = self.archive.observe(ScreenArchiveInput {
                 expected_start_ms: start,
                 costs,
                 exposure,
@@ -136,11 +170,6 @@ impl<'a> FoldCandidateState<'a> {
                         .is_some_and(|t| t.candidate.is_some()))
             {
                 return Err(Error::InvalidScreen);
-            }
-            row.model_version = "F1-fold-candidate-source-v1";
-            row.row.model_version = "F1-fold-candidate-assumed-v1";
-            if let Some(trend) = &mut row.row.trend {
-                trend.model_version = "F1-001-trend-fold-assumed-v1";
             }
             Some(row)
         };
